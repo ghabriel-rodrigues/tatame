@@ -57,6 +57,16 @@ The mobile lanes show as skipped/not triggered unless their paths changed.
 
 Prerequisite: H1 (Netlify links to the repo).
 
+The current deployment workflow builds the web bundle in GitHub Actions
+after successful CI on `main`, then uploads it to Netlify. Configure
+`VITE_IOS_APP_URL` and `VITE_ANDROID_APP_URL` as GitHub repository variables
+for this prebuilt deployment. Use the actual HTTPS App Store or TestFlight URL
+for iOS and Google Play URL for Android. Omit a URL until the destination is
+ready for the intended audience. The download page shows academy contact
+guidance for unavailable channels. After changing either variable, rerun CI
+for the current `main` push and check that the deploy step runs. Verify each
+configured link on the corresponding device.
+
 1. Netlify → **Add new site → Import an existing project** → pick the git
    host and the repository.
 2. Build settings: leave everything to the committed `netlify.toml` (base
@@ -163,8 +173,11 @@ validated env, run migrations as the owner role, deploy the committed image.
    table) and redeploy the site.
 9. Stripe webhook URL registration happens in H4 (needs this host's origin).
 
-**Verify:** `curl https://<api origin>/api/health` (or any public endpoint)
-answers; the Fly logs show a clean NestJS boot (no zod env errors); logging
+**Verify:** `curl -fsS https://<api origin>/readyz` returns
+`{"status":"ready"}`. This probe checks the API's PostgreSQL connection.
+Verify that the hosting service probes the same path. In staging, the probe
+must return 503 when the database is unavailable. The API logs show a clean
+NestJS boot (no zod env errors); logging
 into the deployed web app round-trips against the production API (login sets
 the refresh cookie; a page reload stays authenticated).
 
@@ -215,6 +228,11 @@ here). Live keys appear in exactly one server-side store.
 **Verify:** trigger a transactional email from the production app (e.g. an
 invite); it arrives from the production from-address, and the Resend
 dashboard logs it as delivered — not sandboxed.
+
+When Resend is unconfigured in production, password recovery preserves its
+generic response and logs a warning. Complete a reset with a controlled
+inbox before relying on recovery for the pilot. Keep link tracking disabled
+for this workflow.
 
 ---
 

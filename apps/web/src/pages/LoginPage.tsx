@@ -153,6 +153,7 @@ export function LoginPage() {
       {step.kind === 'credentials' ? (
         <Box component="form" onSubmit={submitCredentials} noValidate>
           <Typography
+            component="h1"
             variant="h3"
             sx={{
               fontSize: 26,

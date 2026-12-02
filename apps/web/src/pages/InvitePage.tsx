@@ -13,6 +13,7 @@ import Box from '@mui/material/Box';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 import { ThemeProvider } from '@mui/material/styles';
+import { useQuery } from '@tanstack/react-query';
 import { useNavigate, useParams } from 'react-router';
 import {
   ApiErrorCodes,
@@ -31,7 +32,7 @@ import {
   TATAME_DEFAULT_BRAND,
   type BrandInput,
 } from '@tatame/design-system';
-import { $api, apiClient } from '../api/api';
+import { apiClient } from '../api/api';
 import { adoptSession, logout, useAuth } from '../auth/auth-store';
 import { PhoneCanvas } from '../components/PhoneCanvas';
 
@@ -754,22 +755,45 @@ function InviteFlow({
   );
 }
 
-function InviteErrorState({ status }: { status: number | undefined }) {
+function InviteErrorState({
+  status,
+  retrying,
+  onRetry,
+}: {
+  status: number | undefined;
+  retrying: boolean;
+  onRetry: () => void;
+}) {
   const navigate = useNavigate();
+  const unavailable = status === 404 || status === 410;
   return (
     <PhoneCanvas>
       <Stack spacing="14px" sx={{ marginTop: '20px' }}>
         <BrandLogo size="md" boxed />
         <Typography
+          component="h1"
           sx={{ fontSize: 24, fontWeight: 700, color: 'var(--fg-1)' }}
         >
-          Convite indisponível
+          {unavailable
+            ? 'Convite indisponível'
+            : 'Não foi possível carregar o convite'}
         </Typography>
         <Typography sx={{ fontSize: 14, color: 'var(--fg-3)' }}>
           {status === 410
             ? 'Este convite expirou ou já foi utilizado. Peça um novo link para a academia.'
-            : 'Não encontramos este convite. Confira o link ou peça um novo para a academia.'}
+            : status === 404
+              ? 'Não encontramos este convite. Confira o link ou peça um novo para a academia.'
+              : 'Verifique sua conexão e tente abrir este mesmo link novamente.'}
         </Typography>
+        {!unavailable && (
+          <TatameButton
+            size="lg"
+            fullWidth
+            label="Tentar novamente"
+            loading={retrying}
+            onPress={onRetry}
+          />
+        )}
         <TatameButton
           variant="secondary"
           size="lg"
@@ -782,14 +806,44 @@ function InviteErrorState({ status }: { status: number | undefined }) {
   );
 }
 
+async function fetchInvite(request: Request): Promise<Response> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (request.signal.aborted) abort();
+  request.signal.addEventListener('abort', abort, { once: true });
+  const timeout = setTimeout(abort, 10_000);
+  try {
+    return await fetch(request, { signal: controller.signal });
+  } finally {
+    clearTimeout(timeout);
+    request.signal.removeEventListener('abort', abort);
+  }
+}
+
+class InviteLookupError extends Error {
+  constructor(readonly status: number) {
+    super('Invitation lookup failed');
+  }
+}
+
 export function InvitePage() {
   const { token = '' } = useParams<'token'>();
-  const query = $api.useQuery(
-    'get',
-    '/v1/public/invites/{token}',
-    { params: { path: { token } } },
-    { retry: false },
-  );
+  const query = useQuery({
+    queryKey: ['public-invite', token],
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const { data, response } = await apiClient.GET(
+        '/v1/public/invites/{token}',
+        {
+          params: { path: { token } },
+          fetch: fetchInvite,
+          signal,
+        },
+      );
+      if (!response.ok || !data) throw new InviteLookupError(response.status);
+      return data;
+    },
+  });
 
   const brand = useMemo(
     () => brandFromTheme(query.data?.academy.theme ?? null),
@@ -816,6 +870,7 @@ export function InvitePage() {
     return (
       <PhoneCanvas>
         <Typography
+          role="status"
           sx={{ fontSize: 14, color: 'var(--fg-3)', marginTop: '20px' }}
         >
           Carregando convite…
@@ -825,8 +880,17 @@ export function InvitePage() {
   }
 
   if (query.isError || !query.data) {
-    const problem = parseProblem(query.error);
-    return <InviteErrorState status={problem?.status} />;
+    return (
+      <InviteErrorState
+        status={
+          query.error instanceof InviteLookupError
+            ? query.error.status
+            : undefined
+        }
+        retrying={query.isFetching}
+        onRetry={() => void query.refetch()}
+      />
+    );
   }
 
   const flow = <InviteFlow token={token} invite={query.data} />;

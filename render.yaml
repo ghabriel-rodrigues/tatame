@@ -23,8 +23,7 @@ services:
     # without touching global paths.
     buildCommand: corepack pnpm install --frozen-lockfile && corepack pnpm nx build api
     startCommand: node apps/api/dist/main.cjs
-    # No dedicated health endpoint yet — Swagger UI answers 200 unauthenticated.
-    healthCheckPath: /docs
+    healthCheckPath: /readyz
     envVars:
       - key: NODE_ENV
         value: production

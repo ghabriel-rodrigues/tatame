@@ -10,7 +10,7 @@
 # DEPLOY (~15 credits each — 16 deploys burned 242 of the 300 monthly free
 # credits on day one). Each deploy records its commit as the deploy message
 # ("sha:<40hex>"); the next run diffs against that recorded commit and skips
-# the deploy entirely when nothing that shapes the published bundle changed.
+# the deploy when neither the bundle inputs nor the public release links changed.
 name: Deploy Web
 
 on:
@@ -27,15 +27,19 @@ concurrency:
 
 env:
   NETLIFY_SITE_ID: 65aaf3be-41e8-4939-b0f5-c2b74a37eee6
+  VITE_IOS_APP_URL: ${{ vars.VITE_IOS_APP_URL }}
+  VITE_ANDROID_APP_URL: ${{ vars.VITE_ANDROID_APP_URL }}
   # Paths that shape the published bundle; anything else skips the deploy.
   WEB_PATHS: >-
     apps/web netlify.toml packages/shared packages/design-system
-    pnpm-lock.yaml
+    pnpm-lock.yaml .github/workflows/deploy-web.yml
 
 jobs:
   deploy:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     steps:
@@ -51,6 +55,15 @@ jobs:
         env:
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
         run: |
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "This run no longer represents main — skipping deploy."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          config=$(node -p 'require("node:crypto").createHash("sha256")
+            .update(JSON.stringify([process.env.VITE_IOS_APP_URL, process.env.VITE_ANDROID_APP_URL]))
+            .digest("hex")')
+          echo "config=$config" >> "$GITHUB_OUTPUT"
           prev=$(curl -sf -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
             "https://api.netlify.com/api/v1/sites/$NETLIFY_SITE_ID/deploys?per_page=40" \
             | node -e '
@@ -59,22 +72,29 @@ jobs:
               process.stdin.on("end", () => {
                 const m = JSON.parse(raw)
                   .filter((d) => d.state === "ready")
-                  .map((d) => /^sha:([0-9a-f]{40})$/.exec(d.title ?? ""))
+                  .map((d) => /^sha:([0-9a-f]{40})(?: config:([0-9a-f]{64}))?$/.exec(d.title ?? ""))
                   .find(Boolean);
-                process.stdout.write(m ? m[1] : "");
+                process.stdout.write(m ? [m[1], m[2] ?? ""].join(" ") : "");
               });')
-          if [ -z "$prev" ] || ! git cat-file -e "$prev^{commit}" 2>/dev/null; then
+          read -r prev_sha prev_config <<< "$prev"
+          if [ -z "$prev_sha" ] || ! git cat-file -e "$prev_sha^{commit}" 2>/dev/null; then
             echo "No previous deploy marker — deploying to establish one."
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "Last deployed commit: $prev"
-          # shellcheck disable=SC2086 — WEB_PATHS is a deliberate word list.
-          if git diff --quiet "$prev" HEAD -- $WEB_PATHS; then
+          if [ "$config" != "$prev_config" ]; then
+            echo "Public release links changed — deploying."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Last deployed commit: $prev_sha"
+          # WEB_PATHS is a deliberate word list.
+          # shellcheck disable=SC2086
+          if git diff --quiet "$prev_sha" HEAD -- $WEB_PATHS; then
             echo "Web bundle inputs unchanged — skipping the paid deploy."
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
-            git diff --name-only "$prev" HEAD -- $WEB_PATHS | head -20
+            git diff --name-only "$prev_sha" HEAD -- $WEB_PATHS | head -20
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -83,7 +103,7 @@ jobs:
 
       - name: Build web
         if: steps.guard.outputs.run == 'true'
-        run: pnpm nx build web
+        run: pnpm nx build web --skip-nx-cache
 
       # --no-build + --filter: the CLI must neither rebuild nor open its
       # interactive monorepo project prompt; the dir is the finished bundle.
@@ -97,4 +117,4 @@ jobs:
           pnpm --package=netlify-cli@23 dlx netlify deploy --prod --no-build
           --filter @org/web --dir apps/web/dist
           --site "$NETLIFY_SITE_ID"
-          --message "sha:${{ github.event.workflow_run.head_sha }}"
+          --message "sha:${{ github.event.workflow_run.head_sha }} config:${{ steps.guard.outputs.config }}"

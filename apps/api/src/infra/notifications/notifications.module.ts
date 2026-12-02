@@ -17,6 +17,14 @@ class ConsoleNotificationDriver implements NotificationPort {
   }
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
 /**
  * Resend driver over plain HTTPS (no SDK dependency). Only wired when
  * RESEND_API_KEY is present; failures are logged, never thrown into the
@@ -31,9 +39,12 @@ class ResendNotificationDriver implements NotificationPort {
   ) {}
 
   async sendPasswordReset(input: PasswordResetNotification): Promise<void> {
+    const web = escapeHtml(input.resetUrl);
+    const mobile = escapeHtml(input.deepLink);
     try {
       const response = await fetch('https://api.resend.com/emails', {
         method: 'POST',
+        signal: AbortSignal.timeout(3_000),
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json',
@@ -43,21 +54,21 @@ class ResendNotificationDriver implements NotificationPort {
           to: [input.to],
           subject: 'Tatame — redefinição de senha',
           html: [
-            `<p>Olá, ${input.fullName}.</p>`,
+            `<p>Olá, ${escapeHtml(input.fullName)}.</p>`,
             '<p>Recebemos um pedido para redefinir sua senha. O link vale por 1 hora e só pode ser usado uma vez.</p>',
-            `<p><a href="${input.resetUrl}">Redefinir senha</a></p>`,
-            `<p>No celular, abra: <a href="${input.deepLink}">${input.deepLink}</a></p>`,
+            `<p><a href="${web}">Redefinir senha</a></p>`,
+            `<p>No celular, abra: <a href="${mobile}">${mobile}</a></p>`,
             '<p>Se você não pediu isso, ignore este e-mail.</p>',
           ].join('\n'),
         }),
       });
       if (!response.ok) {
         this.logger.error(
-          `Resend API error ${response.status}: ${await response.text()}`,
+          `Resend password reset email failed (HTTP ${response.status})`,
         );
       }
-    } catch (error) {
-      this.logger.error(`Resend request failed: ${(error as Error).message}`);
+    } catch {
+      this.logger.error('Resend password reset email request failed');
     }
   }
 }
@@ -67,13 +78,19 @@ class ResendNotificationDriver implements NotificationPort {
     {
       provide: NOTIFICATION_PORT,
       inject: [APP_CONFIG],
-      useFactory: (config: AppConfig): NotificationPort =>
-        config.resendApiKey
-          ? new ResendNotificationDriver(
-              config.resendApiKey,
-              config.resendFromEmail,
-            )
-          : new ConsoleNotificationDriver(),
+      useFactory: (config: AppConfig): NotificationPort => {
+        if (config.resendApiKey) {
+          return new ResendNotificationDriver(
+            config.resendApiKey,
+            config.resendFromEmail,
+          );
+        }
+        if (!config.isProduction) return new ConsoleNotificationDriver();
+        new Logger('Notifications').warn(
+          'Password reset email delivery is not configured',
+        );
+        return { sendPasswordReset: async () => {} };
+      },
     },
   ],
   exports: [NOTIFICATION_PORT],

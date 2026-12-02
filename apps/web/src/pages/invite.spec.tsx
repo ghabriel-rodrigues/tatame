@@ -4,6 +4,7 @@
  */
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { vi } from 'vitest';
 import {
   defaultHandlers,
   http,
@@ -75,6 +76,56 @@ describe('convite flow', () => {
     expect(
       screen.getByText(/Não encontramos este convite/),
     ).toBeInTheDocument();
+  });
+
+  it('lets a visitor retry a temporary lookup failure on the same link', async () => {
+    server.use(
+      http.get('/v1/public/invites/{token}', ({ response }) =>
+        response.untyped(problemResponse(503, 'internal.error')),
+      ),
+    );
+
+    renderRoute(`/convite/${TOKEN}`);
+    const user = userEvent.setup();
+    const retry = await screen.findByRole('button', {
+      name: 'Tentar novamente',
+    });
+    expect(screen.queryByText('Convite indisponível')).not.toBeInTheDocument();
+
+    server.use(
+      http.get('/v1/public/invites/{token}', ({ response }) =>
+        response(200).json(makeInviteLanding()),
+      ),
+    );
+    await user.click(retry);
+    expect(
+      await screen.findByRole('button', { name: 'Aceitar convite' }),
+    ).toBeInTheDocument();
+  });
+
+  it('shows a recovery action after an invitation lookup times out', async () => {
+    const schedule = globalThis.setTimeout;
+    server.use(
+      http.get('/v1/public/invites/{token}', async ({ response }) => {
+        await new Promise<void>((resolve) => schedule(resolve, 50));
+        return response(200).json(makeInviteLanding());
+      }),
+    );
+    const timeout = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((handler, delay, ...args) =>
+        schedule(handler, delay === 10_000 ? 0 : delay, ...args),
+      );
+    try {
+      renderRoute(`/convite/${TOKEN}`);
+
+      expect(
+        await screen.findByRole('button', { name: 'Tentar novamente' }),
+      ).toBeInTheDocument();
+      expect(timeout).toHaveBeenCalledWith(expect.any(Function), 10_000);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 
   async function fillSignup() {

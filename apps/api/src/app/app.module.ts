@@ -23,6 +23,7 @@ import { NotificationsFeedModule } from '../modules/notifications/notifications.
 import { PlatformModule } from '../modules/platform/platform.module.js';
 import { ReportsModule } from '../modules/reports/reports.module.js';
 import { StoreModule } from '../modules/store/store.module.js';
+import { ReadinessController } from './readiness.controller.js';
 
 function flattenValidationErrors(
   errors: ValidationError[],
@@ -43,6 +44,7 @@ function flattenValidationErrors(
  * PermissionsGuard (ticket 03).
  */
 @Module({
+  controllers: [ReadinessController],
   imports: [
     AppConfigModule,
     ClsModule.forRoot({

@@ -34,6 +34,8 @@ export interface TatameButtonProps {
   /** Shows a spinner and disables interaction; announced via `aria-busy`. */
   loading?: boolean;
   fullWidth?: boolean;
+  /** Renders native link semantics for navigation to a URL. */
+  href?: string;
   /** Platform-neutral press handler (web maps it to `onClick`). */
   onPress?: MouseEventHandler<HTMLButtonElement>;
   type?: 'button' | 'submit' | 'reset';
@@ -76,6 +78,7 @@ export function TatameButton({
   disabled = false,
   loading = false,
   fullWidth = false,
+  href,
   onPress,
   type = 'button',
   className,
@@ -94,8 +97,9 @@ export function TatameButton({
       size={MUI_SIZE[size]}
       disabled={disabled || loading}
       fullWidth={fullWidth}
+      href={href}
       onClick={onPress}
-      type={type}
+      type={href ? undefined : type}
       aria-busy={loading || undefined}
       startIcon={
         loading ? (

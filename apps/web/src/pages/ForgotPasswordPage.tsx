@@ -44,6 +44,7 @@ export function ForgotPasswordPage() {
     <PhoneCanvas>
       <BrandLogo size="md" boxed />
       <Typography
+        component="h1"
         variant="h3"
         sx={{
           fontSize: 26,
