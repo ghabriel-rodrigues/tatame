@@ -8,9 +8,10 @@ import {
 } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import type { DbHandle } from '@tatame/db';
-import { sql } from 'drizzle-orm';
 import { Public } from '../common/decorators.js';
 import { APP_DB } from '../infra/db/db.module.js';
+
+const readinessQuery = { text: 'SELECT 1', query_timeout: 1_500 };
 
 @ApiExcludeController()
 @Public()
@@ -26,7 +27,7 @@ export class ReadinessController {
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       // While Postgres is stalled, subsequent checks reuse the pending probe.
-      this.probe ??= this.appDb.db.execute(sql`select 1`).finally(() => {
+      this.probe ??= this.appDb.pool.query(readinessQuery).finally(() => {
         this.probe = undefined;
       });
       await Promise.race([

@@ -19,6 +19,7 @@ export interface DbHandle {
 export interface CreateDbOptions {
   /** Max pool size. */
   max?: number;
+  connectionTimeoutMillis?: number;
   /**
    * Role to `SET ROLE` into on every new connection. Defaults per factory
    * (`tatame_app` / `tatame_platform`). Pass `null` to keep the login role
@@ -31,6 +32,7 @@ function createHandle(
   databaseUrl: string,
   role: string | null,
   max: number,
+  connectionTimeoutMillis?: number,
 ): DbHandle {
   if (role !== null && !/^[a-z_][a-z0-9_]*$/.test(role)) {
     throw new Error(`Invalid database role name: ${role}`);
@@ -44,7 +46,11 @@ function createHandle(
   // tenant isolation off. client.query is FIFO per connection, so the SET
   // ROLE always lands before any pooled query; on failure the connection is
   // torn down (fail closed) rather than serving queries as the login role.
-  const pool = new pg.Pool({ connectionString: databaseUrl, max });
+  const pool = new pg.Pool({
+    connectionString: databaseUrl,
+    max,
+    connectionTimeoutMillis,
+  });
   if (role !== null) {
     pool.on('connect', (client) => {
       client.query(`SET ROLE ${role}`).catch((error: unknown) => {
@@ -75,6 +81,7 @@ export function createAppDb(
     databaseUrl,
     options.role === undefined ? 'tatame_app' : options.role,
     options.max ?? 10,
+    options.connectionTimeoutMillis,
   );
 }
 
@@ -91,6 +98,7 @@ export function createPlatformDb(
     databaseUrl,
     options.role === undefined ? 'tatame_platform' : options.role,
     options.max ?? 5,
+    options.connectionTimeoutMillis,
   );
 }
 

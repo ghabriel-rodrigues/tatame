@@ -4,10 +4,12 @@
  */
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { onlineManager } from '@tanstack/react-query';
 import { vi } from 'vitest';
 import {
   defaultHandlers,
   http,
+  HttpResponse,
   makeAuthSession,
   makeInviteLanding,
   makeMeResponse,
@@ -125,6 +127,65 @@ describe('convite flow', () => {
       expect(timeout).toHaveBeenCalledWith(expect.any(Function), 10_000);
     } finally {
       timeout.mockRestore();
+    }
+  });
+
+  it('times out when response headers arrive before a stalled invitation body', async () => {
+    const schedule = globalThis.setTimeout;
+    let headersSent = false;
+    server.use(
+      http.get('/v1/public/invites/{token}', ({ request }) => {
+        headersSent = true;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{'));
+            request.signal.addEventListener(
+              'abort',
+              () =>
+                controller.error(new DOMException('Timed out', 'AbortError')),
+              { once: true },
+            );
+          },
+        });
+        return new HttpResponse(body, {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+    const timeout = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((handler, delay, ...args) =>
+        schedule(handler, delay === 10_000 ? 80 : delay, ...args),
+      );
+    try {
+      renderRoute(`/convite/${TOKEN}`);
+
+      expect(
+        await screen.findByRole('button', { name: 'Tentar novamente' }),
+      ).toBeInTheDocument();
+      expect(headersSent).toBe(true);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it('announces retry guidance when an invitation is opened offline', async () => {
+    const wasOnline = onlineManager.isOnline();
+    server.use(
+      http.get('/v1/public/invites/{token}', () => HttpResponse.error()),
+    );
+    onlineManager.setOnline(false);
+    try {
+      renderRoute(`/convite/${TOKEN}`);
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Não foi possível carregar o convite',
+      );
+      expect(
+        screen.getByRole('button', { name: 'Tentar novamente' }),
+      ).toBeEnabled();
+    } finally {
+      onlineManager.setOnline(wasOnline);
     }
   });
 

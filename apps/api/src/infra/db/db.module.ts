@@ -44,6 +44,7 @@ class DbLifecycle implements OnApplicationShutdown {
           // Test containers connect as superuser; SET ROLE still applies RLS
           // because tatame_app is NOBYPASSRLS.
           max: 10,
+          connectionTimeoutMillis: 5_000,
         }),
     },
     {

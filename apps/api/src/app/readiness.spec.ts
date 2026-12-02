@@ -14,7 +14,7 @@ describe('API readiness', () => {
     probe = vi.fn();
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(APP_DB)
-      .useValue({ db: { execute: probe }, close: async () => {} })
+      .useValue({ pool: { query: probe }, close: async () => {} })
       .compile();
     app = module.createNestApplication({ logger: false });
     configureApp(app);
@@ -42,7 +42,10 @@ describe('API readiness', () => {
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(await response.json()).toEqual({ status: 'ready' });
-    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe).toHaveBeenCalledExactlyOnceWith({
+      text: 'SELECT 1',
+      query_timeout: 1_500,
+    });
   });
 
   it('returns a generic 503 when the database query rejects', async () => {

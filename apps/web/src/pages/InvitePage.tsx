@@ -774,9 +774,11 @@ function InviteErrorState({
           component="h1"
           sx={{ fontSize: 24, fontWeight: 700, color: 'var(--fg-1)' }}
         >
-          {unavailable
-            ? 'Convite indisponível'
-            : 'Não foi possível carregar o convite'}
+          <span role="alert">
+            {unavailable
+              ? 'Convite indisponível'
+              : 'Não foi possível carregar o convite'}
+          </span>
         </Typography>
         <Typography sx={{ fontSize: 14, color: 'var(--fg-3)' }}>
           {status === 410
@@ -806,17 +808,26 @@ function InviteErrorState({
   );
 }
 
-async function fetchInvite(request: Request): Promise<Response> {
+async function loadInvite(token: string, signal: AbortSignal) {
   const controller = new AbortController();
   const abort = () => controller.abort();
-  if (request.signal.aborted) abort();
-  request.signal.addEventListener('abort', abort, { once: true });
+  if (signal.aborted) abort();
+  signal.addEventListener('abort', abort, { once: true });
   const timeout = setTimeout(abort, 10_000);
   try {
-    return await fetch(request, { signal: controller.signal });
+    const { data, response } = await apiClient.GET(
+      '/v1/public/invites/{token}',
+      {
+        params: { path: { token } },
+        fetch: (request) => fetch(request),
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok || !data) throw new InviteLookupError(response.status);
+    return data;
   } finally {
     clearTimeout(timeout);
-    request.signal.removeEventListener('abort', abort);
+    signal.removeEventListener('abort', abort);
   }
 }
 
@@ -830,19 +841,9 @@ export function InvitePage() {
   const { token = '' } = useParams<'token'>();
   const query = useQuery({
     queryKey: ['public-invite', token],
+    networkMode: 'always',
     retry: false,
-    queryFn: async ({ signal }) => {
-      const { data, response } = await apiClient.GET(
-        '/v1/public/invites/{token}',
-        {
-          params: { path: { token } },
-          fetch: fetchInvite,
-          signal,
-        },
-      );
-      if (!response.ok || !data) throw new InviteLookupError(response.status);
-      return data;
-    },
+    queryFn: ({ signal }) => loadInvite(token, signal),
   });
 
   const brand = useMemo(

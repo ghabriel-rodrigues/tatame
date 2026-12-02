@@ -67,32 +67,20 @@ guidance for unavailable channels. After changing either variable, rerun CI
 for the current `main` push and check that the deploy step runs. Verify each
 configured link on the corresponding device.
 
-1. Netlify → **Add new site → Import an existing project** → pick the git
-   host and the repository.
-2. Build settings: leave everything to the committed `netlify.toml` (base
-   `.`, command `pnpm nx build web`, publish `apps/web/dist`, Node 24).
-   pnpm is selected automatically via the `packageManager` pin in
-   `package.json`. Do not enable any test/plugin steps — Netlify only builds
-   (web-07: Netlify never runs tests).
-3. Set environment variables per **deploy context** (Site configuration →
-   Environment variables). This is the web production env contract
-   (infra-05 §4/§5 — `VITE_*` only; server secrets never enter Netlify):
+1. Keep Netlify Git builds stopped for the production site. Set its site ID
+   and provide the deploy token in GitHub Actions using the existing workflow
+   inputs. The workflow runs the build and uploads `apps/web/dist`.
+2. Keep the same-origin `/v1/*` proxy above the SPA fallback in
+   `netlify.toml`. The web client sends its API requests through this proxy.
+3. Set up the custom domain and HTTPS when the DNS records are ready (H8).
+4. Configure a separate preview site and API if the project needs preview
+   environments. Do not route preview users to production data by default.
 
-   | Variable                      | production                                                                                                                                                                      | deploy-preview / branch-deploy                                             |
-   | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-   | `VITE_API_URL`                | Production API origin, e.g. `https://api.tatame.app` — **unset if** the `/api/*` proxy redirect in `netlify.toml` is activated (H3), which is the recommended same-origin setup | unset (previews are UI-only until a staging backend exists — recorded fog) |
-   | `VITE_STRIPE_PUBLISHABLE_KEY` | live `pk_live_…` (after H4)                                                                                                                                                     | test `pk_test_…` or unset                                                  |
-
-4. Deploy previews per PR come free with the repo link; they inherit the
-   `deploy-preview` context above.
-5. Custom domain + HTTPS: defer to H8 (DNS page); Netlify provisions the
-   certificate automatically once the domain records point at it.
-
-**Verify:** trigger a deploy (Deploys → Trigger deploy). The build runs
-`pnpm nx build web`, publishes `apps/web/dist`, and the site URL serves the
-app: a hard refresh on a deep route (e.g. `/login`) returns the SPA (200 via
-the fallback), and the response carries the `X-Content-Type-Options`,
-`X-Frame-Options` and `Referrer-Policy` headers.
+**Verify:** the GitHub Actions run executes its build and prebuilt deploy
+steps for the current `main` revision. Open the Netlify site and refresh a
+deep route such as `/login`. Confirm that it returns the SPA with the expected
+security headers. Check the download links from the deployed site on each
+supported device.
 
 ---
 
