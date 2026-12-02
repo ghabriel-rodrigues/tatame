@@ -1,8 +1,10 @@
 import {
   Inject,
   Injectable,
+  Logger,
   Module,
   type OnApplicationShutdown,
+  type OnModuleInit,
 } from '@nestjs/common';
 import { createAppDb, createPlatformDb, type DbHandle } from '@tatame/db';
 import { APP_CONFIG, type AppConfig } from '../config/app-config.js';
@@ -21,13 +23,23 @@ export const APP_DB = Symbol('APP_DB');
  */
 export const PLATFORM_DB = Symbol('PLATFORM_DB');
 
-/** Closes both pools on shutdown (graceful-shutdown wiki rule). */
 @Injectable()
-class DbLifecycle implements OnApplicationShutdown {
+class DbLifecycle implements OnModuleInit, OnApplicationShutdown {
+  private readonly logger = new Logger(DbLifecycle.name);
+
   constructor(
     @Inject(APP_DB) private readonly appDb: DbHandle,
     @Inject(PLATFORM_DB) private readonly platformDb: DbHandle,
   ) {}
+
+  onModuleInit(): void {
+    this.appDb.pool.on('error', () => {
+      this.logger.error('Application database pool connection failed');
+    });
+    this.platformDb.pool.on('error', () => {
+      this.logger.error('Platform database pool connection failed');
+    });
+  }
 
   async onApplicationShutdown(): Promise<void> {
     await Promise.allSettled([this.appDb.close(), this.platformDb.close()]);
