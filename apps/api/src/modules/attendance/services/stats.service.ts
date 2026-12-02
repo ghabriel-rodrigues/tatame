@@ -420,63 +420,49 @@ export class StatsService {
         );
       const alunosHoje = Number(alunosRow?.total ?? 0);
 
-      // presença média — month-to-date, per class: active attendances ÷
-      // (materialized sessions × active enrollment count), averaged across
-      // classes that held at least one session with at least one student.
-      const rates: number[] = [];
-      for (const classId of classIds) {
-        const [sessionsRow] = await tx
-          .select({ total: count() })
-          .from(classSessions)
-          .where(
-            and(
-              eq(classSessions.classId, classId),
-              gte(classSessions.sessionDate, monthStart),
-              lte(classSessions.sessionDate, today),
-            ),
-          );
-        const sessionCount = Number(sessionsRow?.total ?? 0);
-        if (sessionCount === 0) continue;
-
-        const [enrolledRow] = await tx
-          .select({ total: count() })
-          .from(enrollments)
-          .where(
-            and(
-              eq(enrollments.classId, classId),
-              eq(enrollments.status, 'active'),
-            ),
-          );
-        const enrolledCount = Number(enrolledRow?.total ?? 0);
-        if (enrolledCount === 0) continue;
-
-        const [attendedRow] = await tx
-          .select({ total: count() })
-          .from(attendances)
-          .innerJoin(
-            classSessions,
-            and(
-              eq(classSessions.tenantId, attendances.tenantId),
-              eq(classSessions.id, attendances.classSessionId),
-            ),
-          )
-          .where(
-            and(
-              isNull(attendances.revokedAt),
-              eq(classSessions.classId, classId),
-              gte(classSessions.sessionDate, monthStart),
-              lte(classSessions.sessionDate, today),
-            ),
-          );
-        rates.push(
-          Number(attendedRow?.total ?? 0) / (sessionCount * enrolledCount),
-        );
-      }
+      // Count attendance against the same active roster as the opportunities.
+      const monthlyAttendance = await tx
+        .select({
+          opportunities: count(),
+          attended: count(attendances.id),
+        })
+        .from(classSessions)
+        .innerJoin(
+          enrollments,
+          and(
+            eq(enrollments.tenantId, classSessions.tenantId),
+            eq(enrollments.classId, classSessions.classId),
+            eq(enrollments.status, 'active'),
+          ),
+        )
+        .leftJoin(
+          attendances,
+          and(
+            eq(attendances.tenantId, classSessions.tenantId),
+            eq(attendances.classSessionId, classSessions.id),
+            eq(attendances.studentId, enrollments.studentId),
+            isNull(attendances.revokedAt),
+          ),
+        )
+        .where(
+          and(
+            inArray(classSessions.classId, classIds),
+            gte(classSessions.sessionDate, monthStart),
+            lte(classSessions.sessionDate, today),
+          ),
+        )
+        .groupBy(classSessions.classId);
       const presencaMediaPct =
-        rates.length === 0
+        monthlyAttendance.length === 0
           ? 0
           : Math.round(
-              (rates.reduce((sum, r) => sum + r, 0) / rates.length) * 100,
+              (monthlyAttendance.reduce(
+                (sum, { attended, opportunities }) =>
+                  sum + attended / opportunities,
+                0,
+              ) /
+                monthlyAttendance.length) *
+                100,
             );
 
       // Today's classes with counts + the next-class hero.

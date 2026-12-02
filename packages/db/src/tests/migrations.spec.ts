@@ -409,42 +409,43 @@ describe('migrations', () => {
     const url = new URL(testAdminUrl());
     url.pathname = `/${dbName}`;
 
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    const fixtureClient = new pg.Client({ connectionString: url.toString() });
     try {
+      await fixtureClient.connect();
       // Phase 2 only, then live data: an invite with a dangling class binding
       // (classes did not exist yet, so any uuid was accepted).
-      await migrate(drizzle(pool), { migrationsFolder: partialDir });
+      await migrate(drizzle(fixtureClient), { migrationsFolder: partialDir });
       const tenant = randomUUID();
       const creator = randomUUID();
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO academies (id, name, slug, contact_email) VALUES ($1, 'Phase2', 'phase2', 'p2@t.dev')`,
         [tenant],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO users (id, email, full_name) VALUES ($1, 'p2@t.dev', 'Phase Two')`,
         [creator],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO invites (id, tenant_id, token_hash, kind, class_id, created_by_user_id, expires_at)
          VALUES ($1, $2, 'phase2-token', 'student', $3, $4, now() + interval '7 days')`,
         [randomUUID(), tenant, randomUUID(), creator],
       );
 
       // The remaining migrations (0006+) must apply on top of that state.
-      await migrate(drizzle(pool), { migrationsFolder });
+      await migrate(drizzle(fixtureClient), { migrationsFolder });
 
-      const invite = await pool.query(
+      const invite = await fixtureClient.query(
         `SELECT class_id FROM invites WHERE token_hash = 'phase2-token'`,
       );
       expect(invite.rows).toHaveLength(1);
       expect(invite.rows[0].class_id).toBeNull(); // dangling binding cleaned
 
-      const fk = await pool.query(
+      const fk = await fixtureClient.query(
         `SELECT 1 FROM pg_constraint WHERE conname = 'invites_class_fk' AND contype = 'f'`,
       );
       expect(fk.rows).toHaveLength(1);
     } finally {
-      await pool.end();
+      await fixtureClient.end();
       await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
       await admin.end();
       rmSync(partialDir, { recursive: true, force: true });
@@ -480,49 +481,50 @@ describe('migrations', () => {
     const url = new URL(testAdminUrl());
     url.pathname = `/${dbName}`;
 
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    const fixtureClient = new pg.Client({ connectionString: url.toString() });
     try {
+      await fixtureClient.connect();
       // Phases 1–5 only, then live data: a student and an invite carrying
       // dangling plan bindings (academy_plans did not exist yet, so any uuid
       // was accepted by the plain-uuid stubs).
-      await migrate(drizzle(pool), { migrationsFolder: partialDir });
+      await migrate(drizzle(fixtureClient), { migrationsFolder: partialDir });
       const tenant = randomUUID();
       const creator = randomUUID();
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO academies (id, name, slug, contact_email) VALUES ($1, 'Phase5', 'phase5', 'p5@t.dev')`,
         [tenant],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO users (id, email, full_name) VALUES ($1, 'p5@t.dev', 'Phase Five')`,
         [creator],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO students (id, tenant_id, full_name, birth_date, academy_plan_id)
          VALUES ($1, $2, 'Phase Five Student', '2000-01-01', $3)`,
         [randomUUID(), tenant, randomUUID()],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO invites (id, tenant_id, token_hash, kind, academy_plan_id, created_by_user_id, expires_at)
          VALUES ($1, $2, 'phase5-token', 'student', $3, $4, now() + interval '7 days')`,
         [randomUUID(), tenant, randomUUID(), creator],
       );
 
       // The billing migrations (0014+) must apply on top of that state.
-      await migrate(drizzle(pool), { migrationsFolder });
+      await migrate(drizzle(fixtureClient), { migrationsFolder });
 
-      const student = await pool.query(
+      const student = await fixtureClient.query(
         `SELECT academy_plan_id FROM students WHERE full_name = 'Phase Five Student'`,
       );
       expect(student.rows).toHaveLength(1);
       expect(student.rows[0].academy_plan_id).toBeNull(); // dangling binding cleaned
 
-      const invite = await pool.query(
+      const invite = await fixtureClient.query(
         `SELECT academy_plan_id FROM invites WHERE token_hash = 'phase5-token'`,
       );
       expect(invite.rows).toHaveLength(1);
       expect(invite.rows[0].academy_plan_id).toBeNull(); // dangling binding cleaned
 
-      const fks = await pool.query(
+      const fks = await fixtureClient.query(
         `SELECT conname FROM pg_constraint
          WHERE conname IN ('students_academy_plan_fk', 'invites_academy_plan_fk') AND contype = 'f'`,
       );
@@ -531,7 +533,7 @@ describe('migrations', () => {
         'students_academy_plan_fk',
       ]);
     } finally {
-      await pool.end();
+      await fixtureClient.end();
       await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
       await admin.end();
       rmSync(partialDir, { recursive: true, force: true });
@@ -567,70 +569,73 @@ describe('migrations', () => {
     const url = new URL(testAdminUrl());
     url.pathname = `/${dbName}`;
 
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    const fixtureClient = new pg.Client({ connectionString: url.toString() });
     try {
+      await fixtureClient.connect();
       // Phases 1–6 only, then live data: an event-origin charge with a
       // dangling registration binding (event_registrations did not exist yet,
       // so the BIL.2 plain-uuid stub accepted any uuid) plus its settlement
       // attempt — and a plan charge that must survive the cleanup untouched.
-      await migrate(drizzle(pool), { migrationsFolder: partialDir });
+      await migrate(drizzle(fixtureClient), { migrationsFolder: partialDir });
       const tenant = randomUUID();
       const student = randomUUID();
       const plan = randomUUID();
       const eventCharge = randomUUID();
       const planCharge = randomUUID();
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO academies (id, name, slug, contact_email) VALUES ($1, 'Phase6', 'phase6', 'p6@t.dev')`,
         [tenant],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO students (id, tenant_id, full_name, birth_date) VALUES ($1, $2, 'Phase Six Student', '2000-01-01')`,
         [student, tenant],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO academy_plans (id, tenant_id, name, amount_cents, recurrence, due_day)
          VALUES ($1, $2, 'Mensal', 18000, 'monthly', 5)`,
         [plan, tenant],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO charges (id, tenant_id, student_id, origin, event_registration_id, amount_cents, due_date)
          VALUES ($1, $2, $3, 'event', $4, 6000, '2026-09-01')`,
         [eventCharge, tenant, student, randomUUID()],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO payments (id, tenant_id, charge_id, method, amount_cents, provider)
          VALUES ($1, $2, $3, 'pix', 6000, 'simulated')`,
         [randomUUID(), tenant, eventCharge],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO charges (id, tenant_id, student_id, origin, academy_plan_id, period_start, period_end, amount_cents, due_date)
          VALUES ($1, $2, $3, 'plan', $4, '2026-08-01', '2026-08-31', 18000, '2026-08-05')`,
         [planCharge, tenant, student, plan],
       );
 
       // The events migrations (0017+) must apply on top of that state.
-      await migrate(drizzle(pool), { migrationsFolder });
+      await migrate(drizzle(fixtureClient), { migrationsFolder });
 
       // The dangling event charge and its payment are gone (the per-origin
       // CHECK forbids nulling, unlike the 0006/0014 nullable stubs)...
-      const gone = await pool.query(
+      const gone = await fixtureClient.query(
         `SELECT 1 FROM charges WHERE origin = 'event'`,
       );
       expect(gone.rows).toHaveLength(0);
-      const orphanPayments = await pool.query(`SELECT 1 FROM payments`);
+      const orphanPayments = await fixtureClient.query(
+        `SELECT 1 FROM payments`,
+      );
       expect(orphanPayments.rows).toHaveLength(0);
       // ...while plan money survives untouched.
-      const survivor = await pool.query(
+      const survivor = await fixtureClient.query(
         `SELECT id FROM charges WHERE origin = 'plan'`,
       );
       expect(survivor.rows.map((r) => r.id)).toEqual([planCharge]);
 
-      const fk = await pool.query(
+      const fk = await fixtureClient.query(
         `SELECT 1 FROM pg_constraint WHERE conname = 'charges_event_registration_fk' AND contype = 'f'`,
       );
       expect(fk.rows).toHaveLength(1);
     } finally {
-      await pool.end();
+      await fixtureClient.end();
       await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
       await admin.end();
       rmSync(partialDir, { recursive: true, force: true });
@@ -666,82 +671,85 @@ describe('migrations', () => {
     const url = new URL(testAdminUrl());
     url.pathname = `/${dbName}`;
 
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    const fixtureClient = new pg.Client({ connectionString: url.toString() });
     try {
+      await fixtureClient.connect();
       // Phases 1–8 only, then live data: an order-origin charge with a
       // dangling order binding (orders did not exist yet, so the BIL.2
       // plain-uuid stub accepted any uuid) plus its settlement attempt — and
       // a plan charge that must survive the cleanup untouched.
-      await migrate(drizzle(pool), { migrationsFolder: partialDir });
+      await migrate(drizzle(fixtureClient), { migrationsFolder: partialDir });
       const tenant = randomUUID();
       const student = randomUUID();
       const plan = randomUUID();
       const orderCharge = randomUUID();
       const planCharge = randomUUID();
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO academies (id, name, slug, contact_email) VALUES ($1, 'Phase8', 'phase8', 'p8@t.dev')`,
         [tenant],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO students (id, tenant_id, full_name, birth_date) VALUES ($1, $2, 'Phase Eight Student', '2000-01-01')`,
         [student, tenant],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO academy_plans (id, tenant_id, name, amount_cents, recurrence, due_day)
          VALUES ($1, $2, 'Mensal', 18000, 'monthly', 5)`,
         [plan, tenant],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO charges (id, tenant_id, student_id, origin, order_id, amount_cents, due_date)
          VALUES ($1, $2, $3, 'order', $4, 12900, '2026-09-01')`,
         [orderCharge, tenant, student, randomUUID()],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO payments (id, tenant_id, charge_id, method, amount_cents, provider)
          VALUES ($1, $2, $3, 'pix', 12900, 'simulated')`,
         [randomUUID(), tenant, orderCharge],
       );
-      await pool.query(
+      await fixtureClient.query(
         `INSERT INTO charges (id, tenant_id, student_id, origin, academy_plan_id, period_start, period_end, amount_cents, due_date)
          VALUES ($1, $2, $3, 'plan', $4, '2026-08-01', '2026-08-31', 18000, '2026-08-05')`,
         [planCharge, tenant, student, plan],
       );
 
       // The store migrations (0020+) must apply on top of that state.
-      await migrate(drizzle(pool), { migrationsFolder });
+      await migrate(drizzle(fixtureClient), { migrationsFolder });
 
       // The dangling order charge and its payment are gone (the per-origin
       // CHECK forbids nulling, exactly like the 0017 event-stub cleanup)...
-      const gone = await pool.query(
+      const gone = await fixtureClient.query(
         `SELECT 1 FROM charges WHERE origin = 'order'`,
       );
       expect(gone.rows).toHaveLength(0);
-      const orphanPayments = await pool.query(`SELECT 1 FROM payments`);
+      const orphanPayments = await fixtureClient.query(
+        `SELECT 1 FROM payments`,
+      );
       expect(orphanPayments.rows).toHaveLength(0);
       // ...while plan money survives untouched.
-      const survivor = await pool.query(
+      const survivor = await fixtureClient.query(
         `SELECT id FROM charges WHERE origin = 'plan'`,
       );
       expect(survivor.rows.map((r) => r.id)).toEqual([planCharge]);
 
-      const fk = await pool.query(
+      const fk = await fixtureClient.query(
         `SELECT 1 FROM pg_constraint WHERE conname = 'charges_order_fk' AND contype = 'f'`,
       );
       expect(fk.rows).toHaveLength(1);
 
       // The STO.2 relaxation landed with the hardening: student_id is now
       // nullable, guarded by the per-origin CHECK instead of NOT NULL.
-      const studentCol = await pool.query(
+      const studentCol = await fixtureClient.query(
         `SELECT is_nullable FROM information_schema.columns
          WHERE table_name = 'charges' AND column_name = 'student_id'`,
       );
       expect(studentCol.rows[0].is_nullable).toBe('YES');
-      const ck = await pool.query(
+      const ck = await fixtureClient.query(
         `SELECT 1 FROM pg_constraint WHERE conname = 'charges_student_origin_ck' AND contype = 'c'`,
       );
       expect(ck.rows).toHaveLength(1);
     } finally {
-      await pool.end();
+      await fixtureClient.end();
       await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
       await admin.end();
       rmSync(partialDir, { recursive: true, force: true });
@@ -853,13 +861,14 @@ describe('migrations', () => {
     const url = new URL(testAdminUrl());
     url.pathname = `/${dbName}`;
 
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    const fixtureClient = new pg.Client({ connectionString: url.toString() });
     try {
+      await fixtureClient.connect();
       // Phases 1–10 only, then live data: one academy with a complete valid
       // (lowercase — the placeholder never validated case) triplet, one with
       // placeholder noise, one with no theme at all.
-      await migrate(drizzle(pool), { migrationsFolder: partialDir });
-      await pool.query(
+      await migrate(drizzle(fixtureClient), { migrationsFolder: partialDir });
+      await fixtureClient.query(
         `INSERT INTO academies (id, name, slug, contact_email, theme) VALUES
            ($1, 'Branded', 'phase10-branded', 'b@t.dev', '{"deep":"#14213d","vibrant":"#3a5fa8","accent":"#E63946"}'::jsonb),
            ($2, 'Noise', 'phase10-noise', 'n@t.dev', '{"deep":"not-a-color","primary":"#123456"}'::jsonb),
@@ -868,9 +877,9 @@ describe('migrations', () => {
       );
 
       // The config migrations (0025+) must apply on top of that state.
-      await migrate(drizzle(pool), { migrationsFolder });
+      await migrate(drizzle(fixtureClient), { migrationsFolder });
 
-      const rows = await pool.query(
+      const rows = await fixtureClient.query(
         `SELECT slug, brand_deep, brand_vibrant, brand_accent FROM academies ORDER BY slug`,
       );
       expect(rows.rows).toEqual([
@@ -894,7 +903,7 @@ describe('migrations', () => {
         },
       ]);
     } finally {
-      await pool.end();
+      await fixtureClient.end();
       await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
       await admin.end();
       rmSync(partialDir, { recursive: true, force: true });

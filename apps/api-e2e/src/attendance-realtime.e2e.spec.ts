@@ -1,10 +1,12 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { and, count, eq, isNull } from 'drizzle-orm';
+import { and, count, eq, isNull, ne } from 'drizzle-orm';
 import { LiveRoomRegistry, StreamTicketService } from '@org/api';
 import {
   attendances,
   classSessions,
+  enrollments,
+  students,
   withPlatform,
   withTenant,
 } from '@tatame/db';
@@ -464,5 +466,70 @@ describe('attendance realtime + derived stats (ATT.10/ATT.11/13)', () => {
     expect(liveClass.checkedInCount).toBe(1);
     expect(liveClass.enrolledCount).toBe(1);
     expect(res.body.nextClass).not.toBeNull();
+  });
+
+  it('professor dashboard counts attendance only for the active class roster', async () => {
+    const multi = await t.login('multi@tatame.dev');
+    const membership = multi.memberships.find(
+      (entry: { role: string; academySlug: string }) =>
+        entry.role === 'professor' && entry.academySlug === 'alpha-jj',
+    );
+    const switched = await t
+      .http()
+      .post('/v1/auth/switch')
+      .set(bearer(multi.accessToken))
+      .send({ membershipId: membership.id });
+    expect(switched.status).toBe(200);
+
+    const created = await t
+      .http()
+      .post('/v1/admin/classes')
+      .set(bearer(admin))
+      .send({
+        name: 'Attendance roster',
+        professorUserId: multi.user.id,
+        capacity: 20,
+        schedules: nowSlot(),
+      });
+    expect(created.status).toBe(201);
+    const classId = created.body.class.id;
+
+    await withTenant(t.appDb.db, alphaId, async (tx) => {
+      const [enrolled, unenrolled] = await tx
+        .select({ id: students.id })
+        .from(students)
+        .where(
+          and(eq(students.tenantId, alphaId), ne(students.id, anaStudentId)),
+        )
+        .orderBy(students.id)
+        .limit(2);
+      await tx.insert(enrollments).values(
+        [anaStudentId, enrolled!.id].map((studentId) => ({
+          tenantId: alphaId,
+          classId,
+          studentId,
+        })),
+      );
+      const [session] = await tx
+        .insert(classSessions)
+        .values({ tenantId: alphaId, classId, sessionDate: spDate() })
+        .returning({ id: classSessions.id });
+      await tx.insert(attendances).values(
+        [anaStudentId, unenrolled!.id].map((studentId) => ({
+          tenantId: alphaId,
+          classSessionId: session!.id,
+          studentId,
+          method: 'manual' as const,
+          recordedByUserId: multi.user.id,
+        })),
+      );
+    });
+
+    const dashboard = await t
+      .http()
+      .get('/v1/professor/dashboard')
+      .set(bearer(switched.body.accessToken));
+    expect(dashboard.status).toBe(200);
+    expect(dashboard.body.presencaMediaPct).toBe(50);
   });
 });
