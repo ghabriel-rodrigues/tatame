@@ -4,8 +4,8 @@
  * notifications seam: the `billing` domain module is the ONLY consumer and
  * never imports a provider SDK. The billing service consumes ONLY normalized
  * {@link ProviderEvent}s — whether they came from the simulated endpoint or
- * the future Stripe webhook is invisible downstream, so the stage-2 swap is a
- * driver-only change.
+ * the Stripe webhook is invisible to the billing ledger's provider-neutral
+ * transitions.
  */
 export const PAYMENT_PROVIDER_PORT = Symbol('PAYMENT_PROVIDER_PORT');
 
@@ -21,6 +21,13 @@ export interface ChargeIntent {
   dueDate: string;
   /** Client copy, e.g. "Mensalidade de agosto · Horizonte BJJ". */
   description?: string;
+  stripe?: {
+    attemptId: string;
+    destinationAccountId: string;
+    applicationFeeCents: number;
+    payerName: string;
+    payerEmail: string;
+  };
 }
 
 export interface MandateIntent {
@@ -55,12 +62,20 @@ export interface CardChargeResult {
   card: { brand: string; last4: string };
 }
 
+export interface StripePixEventContext {
+  eventId: string;
+  paymentId: string;
+  chargeId: string;
+  destinationAccountId: string;
+  amountCents: number;
+  currency: string;
+}
+
 /**
  * Normalized provider event union — the ONE shape the billing service
- * consumes. The simulated driver synthesizes these; the Stripe driver's
- * webhook verification will parse into the same union. `tenantId` rides the
- * event (Stripe stage: from PaymentIntent metadata) so the handler can bind
- * the RLS context without a cross-tenant lookup.
+ * consumes. The simulated driver synthesizes these and the Stripe driver
+ * normalizes signed PaymentIntents. The tenant identifier binds the ledger
+ * lookup to the tenant's RLS context.
  */
 export type ProviderEvent =
   | {
@@ -70,6 +85,7 @@ export type ProviderEvent =
       providerPaymentId: string;
       /** ISO instant of settlement. */
       paidAt: string;
+      stripe?: StripePixEventContext;
     }
   | {
       type: 'payment.failed';
@@ -77,6 +93,7 @@ export type ProviderEvent =
       tenantId: string;
       providerPaymentId: string;
       reason?: string;
+      stripe?: StripePixEventContext;
     }
   | {
       type: 'payment.refunded';
@@ -103,6 +120,9 @@ export interface PaymentProviderPort {
 
   createPixCharge(intent: ChargeIntent): Promise<PixChargeResult>;
 
+  /** True only after the provider confirms that the intent is canceled. */
+  cancelPixCharge?(providerPaymentId: string): Promise<boolean>;
+
   createBoletoCharge(intent: ChargeIntent): Promise<BoletoChargeResult>;
 
   /**
@@ -125,7 +145,10 @@ export interface PaymentProviderPort {
   /**
    * Webhook verification → normalized events. The simulated driver has no
    * webhooks (the simulate endpoint synthesizes events directly); the Stripe
-   * driver implements signature verification here at the stage-2 swap.
+   * driver authenticates signatures before returning normalized events.
    */
-  verifyAndParseWebhook(rawBody: Buffer, signature: string): ProviderEvent[];
+  verifyAndParseWebhook(
+    rawBody: Buffer,
+    signature: string,
+  ): Promise<ProviderEvent[]>;
 }

@@ -12,7 +12,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api/query';
 import { billingErrorMessage } from './copy';
-import type { PaymentCreatedResponse, PaymentView } from './types';
+import type { PaymentView } from './types';
 
 /** Which persona surface the sheet was opened from. `store` is the
  *  persona-neutral order-charge route shared by aluno and professor. */
@@ -47,9 +47,17 @@ export function usePendingPayment(options: {
   scope: PaymentScope;
   chargeId: string;
   method: 'pix' | 'boleto';
-}): { payment: PaymentView | null; pending: boolean; error: string | null } {
+}): {
+  payment: PaymentView | null;
+  receivedAt: number | null;
+  pending: boolean;
+  error: string | null;
+} {
   const create = useCreatePayment(options.scope);
-  const [created, setCreated] = useState<PaymentCreatedResponse | null>(null);
+  const [created, setCreated] = useState<{
+    payment: PaymentView;
+    receivedAt: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const requested = useRef(false);
 
@@ -62,7 +70,8 @@ export function usePendingPayment(options: {
         body: { method: options.method },
       },
       {
-        onSuccess: setCreated,
+        onSuccess: ({ payment }) =>
+          setCreated({ payment, receivedAt: Date.now() }),
         onError: (mutationError) =>
           setError(billingErrorMessage(mutationError)),
       },
@@ -71,6 +80,7 @@ export function usePendingPayment(options: {
 
   return {
     payment: created?.payment ?? null,
+    receivedAt: created?.receivedAt ?? null,
     pending: create.isPending,
     error,
   };

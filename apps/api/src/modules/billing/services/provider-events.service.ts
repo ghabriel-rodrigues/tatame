@@ -13,6 +13,11 @@ import {
   type DbHandle,
   type DbTransaction,
 } from '@tatame/db';
+import {
+  ErrorCodes,
+  ProblemException,
+  problem,
+} from '../../../common/problem.js';
 import { APP_DB } from '../../../infra/db/db.module.js';
 import type { ProviderEvent } from '../../../infra/payments/payment-provider.port.js';
 import {
@@ -35,6 +40,13 @@ import {
   type ChargePaidEvent,
   type ChargeRefundedEvent,
 } from '../billing.events.js';
+import {
+  lockPaymentCharge,
+  pendingStripePayments,
+  readStripePixAttempt,
+  stripePixBinding,
+  type StripePixAttemptData,
+} from './stripe-pix-attempt.js';
 
 /** Who a settlement is attributed to in the audit trail. */
 export interface BillingActor {
@@ -49,18 +61,28 @@ export interface ProviderEventOutcome {
   chargeId?: string;
 }
 
+type PaymentStateEvent = Extract<
+  ProviderEvent,
+  { type: 'payment.succeeded' | 'payment.failed' }
+>;
+
+type LockedPayment = {
+  payment: typeof payments.$inferSelect;
+  charge: typeof charges.$inferSelect;
+  stripe?: StripePixAttemptData;
+};
+
 /**
  * THE normalized-event handler (backend wayfinder 05): every settlement —
  * simulate endpoint, inline card charge, mandate auto-settle at
- * materialization, admin refund, and the future Stripe webhook — funnels
+ * materialization, admin refund, and the verified Stripe webhook — funnels
  * through here, so the entire paid-flow (charge status, receipt, audit,
  * domain events, repasse read model) is exercised identically regardless of
- * provider. Idempotent under re-delivery: the payment row is resolved by the
- * `(provider, provider_payment_id)` unique key and already-final payments
- * no-op.
+ * provider. Stripe can settle a matching reservation even before its
+ * PaymentIntent ID has been recorded. Already-final payments no-op.
  *
- * v1 always has a request actor (the payer or the admin trigger); the Stripe
- * webhook stage introduces a system actor with the swap.
+ * Stripe events attribute settlement to the payer recorded at reservation and
+ * carry the provider event ID in the audit entry.
  */
 @Injectable()
 export class ProviderEventsService {
@@ -75,6 +97,7 @@ export class ProviderEventsService {
     event: ProviderEvent,
     actor: BillingActor,
   ): Promise<ProviderEventOutcome> {
+    if (event.provider !== 'simulated') return { applied: false };
     switch (event.type) {
       case 'payment.succeeded':
         return this.onPaymentSucceeded(event, actor);
@@ -91,9 +114,31 @@ export class ProviderEventsService {
     }
   }
 
+  async handleStripeWebhookEvent(
+    event: ProviderEvent,
+  ): Promise<ProviderEventOutcome> {
+    if (event.provider !== 'stripe') return { applied: false };
+    try {
+      if (event.type === 'payment.succeeded' && event.stripe) {
+        return await this.onPaymentSucceeded(event);
+      }
+      if (event.type === 'payment.failed' && event.stripe) {
+        return await this.onPaymentFailed(event);
+      }
+      return { applied: false };
+    } catch (error) {
+      if (error instanceof ProblemException) throw error;
+      throw problem(
+        503,
+        ErrorCodes.INTERNAL,
+        'Pix settlement could not be recorded',
+      );
+    }
+  }
+
   private async onPaymentSucceeded(
     event: Extract<ProviderEvent, { type: 'payment.succeeded' }>,
-    actor: BillingActor,
+    actor?: BillingActor,
   ): Promise<ProviderEventOutcome> {
     let paid: ChargePaidEvent | null = null;
     let registrationConfirmed: RegistrationConfirmedEvent | null = null;
@@ -101,26 +146,31 @@ export class ProviderEventsService {
     let lowStock: ProductLowStockEvent[] = [];
     const outcome = await withTenant(
       this.appDb.db,
-      { tenantId: event.tenantId, userId: actor.userId },
+      actor
+        ? { tenantId: event.tenantId, userId: actor.userId }
+        : event.tenantId,
       async (tx): Promise<ProviderEventOutcome> => {
-        const payment = await this.paymentByProviderId(
-          tx,
-          event.provider,
-          event.providerPaymentId,
-        );
-        if (!payment) {
-          this.logger.warn(
-            `payment.succeeded for unknown ${event.providerPaymentId} — ignored`,
-          );
-          return { applied: false };
-        }
+        const target = await this.lockPaymentForEvent(tx, event);
+        if (!target) return { applied: false };
+        const { payment, charge, stripe } = target;
+        const settlementActor = stripe?.actor ?? actor;
+        if (!settlementActor) return { applied: false };
         // Idempotent re-delivery: a final payment never transitions again.
-        if (payment.status !== 'pending') {
+        if (
+          payment.status !== 'pending' ||
+          (charge.status !== 'open' && charge.status !== 'overdue')
+        ) {
           return {
             applied: false,
             paymentId: payment.id,
             chargeId: payment.chargeId,
           };
+        }
+        if (
+          event.provider === 'simulated' &&
+          (await pendingStripePayments(tx, charge.id)).length
+        ) {
+          return { applied: false, paymentId: payment.id, chargeId: charge.id };
         }
 
         const paidAt = new Date(event.paidAt);
@@ -131,75 +181,72 @@ export class ProviderEventsService {
             status: 'succeeded',
             paidAt,
             receiptUrl,
+            ...(stripe && {
+              providerPaymentId: event.providerPaymentId,
+              providerData: stripePixBinding(stripe),
+            }),
             updatedAt: new Date(),
           })
           .where(eq(payments.id, payment.id));
 
-        const [charge] = await tx
-          .select()
-          .from(charges)
-          .where(eq(charges.id, payment.chargeId));
-        if (!charge) return { applied: false, paymentId: payment.id };
-
-        if (charge.status === 'open' || charge.status === 'overdue') {
-          await tx
-            .update(charges)
-            .set({ status: 'paid', updatedAt: new Date() })
-            .where(eq(charges.id, charge.id));
-          await this.audit(
-            tx,
-            event.tenantId,
-            actor,
-            'billing.charge.paid',
-            'charge',
-            charge.id,
-            {
-              payment_id: payment.id,
-              method: payment.method,
-              provider: event.provider,
-              provider_payment_id: event.providerPaymentId,
-            },
-          );
-          paid = {
-            tenantId: event.tenantId,
-            chargeId: charge.id,
-            origin: charge.origin,
-            studentId: charge.studentId,
-            guardianId: charge.guardianId,
-            audience: charge.guardianId ? 'guardian' : 'student',
-            amountCents: charge.amountCents,
-            currency: charge.currency,
-            dueDate: charge.dueDate,
-            periodStart: charge.periodStart,
-            paymentId: payment.id,
+        await tx
+          .update(charges)
+          .set({ status: 'paid', updatedAt: new Date() })
+          .where(eq(charges.id, charge.id));
+        await this.audit(
+          tx,
+          event.tenantId,
+          settlementActor,
+          'billing.charge.paid',
+          'charge',
+          charge.id,
+          {
+            payment_id: payment.id,
             method: payment.method,
-            paidAt: paidAt.toISOString(),
-            receiptUrl,
-          };
-          // Spec 008: settlement of an event-origin charge ALSO confirms its
-          // registration — same handler, same transaction, so the simulate
-          // button and the future Stripe webhook behave identically.
-          registrationConfirmed = await this.confirmEventRegistration(
-            tx,
-            event.tenantId,
-            actor,
-            charge,
-          );
-          // Spec 009: settlement of an order-origin charge ALSO flips the
-          // order pending → paid and decrements stock — same handler, same
-          // transaction, idempotent by the order-status transition itself.
-          const settled = await this.settleOrder(
-            tx,
-            event.tenantId,
-            actor,
-            charge,
-            payment.id,
-            paidAt,
-          );
-          if (settled) {
-            orderPaid = settled.paid;
-            lowStock = settled.lowStock;
-          }
+            provider: event.provider,
+            provider_payment_id: event.providerPaymentId,
+            ...(event.stripe && { provider_event_id: event.stripe.eventId }),
+          },
+        );
+        paid = {
+          tenantId: event.tenantId,
+          chargeId: charge.id,
+          origin: charge.origin,
+          studentId: charge.studentId,
+          guardianId: charge.guardianId,
+          audience: charge.guardianId ? 'guardian' : 'student',
+          amountCents: charge.amountCents,
+          currency: charge.currency,
+          dueDate: charge.dueDate,
+          periodStart: charge.periodStart,
+          paymentId: payment.id,
+          method: payment.method,
+          paidAt: paidAt.toISOString(),
+          receiptUrl,
+        };
+        // Spec 008: settlement of an event-origin charge ALSO confirms its
+        // registration — same handler, same transaction, so the simulate
+        // button and the future Stripe webhook behave identically.
+        registrationConfirmed = await this.confirmEventRegistration(
+          tx,
+          event.tenantId,
+          settlementActor,
+          charge,
+        );
+        // Spec 009: settlement of an order-origin charge ALSO flips the
+        // order pending → paid and decrements stock — same handler, same
+        // transaction, idempotent by the order-status transition itself.
+        const settled = await this.settleOrder(
+          tx,
+          event.tenantId,
+          settlementActor,
+          charge,
+          payment.id,
+          paidAt,
+        );
+        if (settled) {
+          orderPaid = settled.paid;
+          lowStock = settled.lowStock;
         }
         return { applied: true, paymentId: payment.id, chargeId: charge.id };
       },
@@ -219,21 +266,25 @@ export class ProviderEventsService {
     event: Extract<ProviderEvent, { type: 'payment.failed' }>,
   ): Promise<ProviderEventOutcome> {
     return withTenant(this.appDb.db, event.tenantId, async (tx) => {
-      const payment = await this.paymentByProviderId(
-        tx,
-        event.provider,
-        event.providerPaymentId,
-      );
-      if (!payment || payment.status !== 'pending') {
+      const target = await this.lockPaymentForEvent(tx, event);
+      if (!target || target.payment.status !== 'pending') {
         return {
           applied: false,
-          paymentId: payment?.id,
-          chargeId: payment?.chargeId,
+          paymentId: target?.payment.id,
+          chargeId: target?.payment.chargeId,
         };
       }
+      const { payment, stripe } = target;
       await tx
         .update(payments)
-        .set({ status: 'failed', updatedAt: new Date() })
+        .set({
+          status: 'failed',
+          ...(stripe && {
+            providerPaymentId: event.providerPaymentId,
+            providerData: stripePixBinding(stripe),
+          }),
+          updatedAt: new Date(),
+        })
         .where(eq(payments.id, payment.id));
       // The charge stays open — the aluno simply tries again.
       return {
@@ -255,12 +306,13 @@ export class ProviderEventsService {
       this.appDb.db,
       { tenantId: event.tenantId, userId: actor.userId },
       async (tx): Promise<ProviderEventOutcome> => {
-        const payment = await this.paymentByProviderId(
+        const target = await this.lockExistingPayment(
           tx,
           event.provider,
           event.providerPaymentId,
         );
-        if (!payment) return { applied: false };
+        if (!target) return { applied: false };
+        const { payment, charge } = target;
         // Only settled payments refund; re-delivery no-ops.
         if (payment.status !== 'succeeded') {
           return {
@@ -280,12 +332,6 @@ export class ProviderEventsService {
             updatedAt: new Date(),
           })
           .where(eq(payments.id, payment.id));
-
-        const [charge] = await tx
-          .select()
-          .from(charges)
-          .where(eq(charges.id, payment.chargeId));
-        if (!charge) return { applied: true, paymentId: payment.id };
 
         if (charge.status === 'paid') {
           await tx
@@ -643,6 +689,78 @@ export class ProviderEventsService {
         ),
       );
     return row ?? null;
+  }
+
+  private async lockExistingPayment(
+    tx: DbTransaction,
+    provider: 'simulated' | 'stripe',
+    providerPaymentId: string,
+  ): Promise<LockedPayment | null> {
+    const found = await this.paymentByProviderId(
+      tx,
+      provider,
+      providerPaymentId,
+    );
+    if (!found) return null;
+    const charge = await lockPaymentCharge(tx, found.chargeId);
+    if (!charge) return null;
+    const payment = await this.paymentByProviderId(
+      tx,
+      provider,
+      providerPaymentId,
+    );
+    return payment ? { charge, payment } : null;
+  }
+
+  private async lockPaymentForEvent(
+    tx: DbTransaction,
+    event: PaymentStateEvent,
+  ): Promise<LockedPayment | null> {
+    if (event.provider === 'simulated') {
+      return this.lockExistingPayment(
+        tx,
+        event.provider,
+        event.providerPaymentId,
+      );
+    }
+    const binding = event.stripe;
+    if (!binding) return null;
+
+    // Reservation, binding and settlement serialize on the same charge row.
+    const charge = await lockPaymentCharge(tx, binding.chargeId);
+    if (charge?.origin !== 'plan' || charge.tenantId !== event.tenantId)
+      return null;
+    const [payment] = await tx
+      .select()
+      .from(payments)
+      .where(
+        and(
+          eq(payments.id, binding.paymentId),
+          eq(payments.chargeId, charge.id),
+          eq(payments.provider, 'stripe'),
+          eq(payments.method, 'pix'),
+        ),
+      );
+    if (!payment || payment.tenantId !== event.tenantId) return null;
+
+    const snapshot = readStripePixAttempt(payment.providerData);
+    if (
+      !snapshot ||
+      snapshot.destinationAccountId !== binding.destinationAccountId ||
+      payment.amountCents !== binding.amountCents ||
+      payment.currency !== binding.currency.toUpperCase() ||
+      payment.amountCents !== charge.amountCents ||
+      payment.currency !== charge.currency
+    )
+      return null;
+
+    if (
+      payment.providerPaymentId !== event.providerPaymentId &&
+      (payment.providerPaymentId !== null || payment.status !== 'pending')
+    )
+      return null;
+
+    return { charge, payment, stripe: snapshot };
   }
 
   /** In-transaction audit via the append-only SECURITY DEFINER seam. */

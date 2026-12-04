@@ -15,8 +15,12 @@ import {
   screen,
   waitFor,
 } from 'expo-router/testing-library';
+import { AccessibilityInfo } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as SecureStore from 'expo-secure-store';
+import QRCode from 'react-native-qrcode-svg';
+import { tokens } from '@tatame/design-system/native';
+import type { PaymentView } from '../../src/features/billing/types';
 import { queryClient } from '../../src/session/api';
 import { sessionTestApi } from '../../src/session/session-store';
 import {
@@ -33,10 +37,18 @@ import {
   makeBoletoPayment,
   makeOpenCharge,
   makePixPayment,
+  makeReceipt,
   makeWallet,
 } from '../helpers/billing';
 
 jest.useFakeTimers();
+
+const STRIPE_PIX_CODE = '00020101021226830014br.gov.bcb.pixTEST-PIX-CODE';
+const RECEIPT_PATH = `/v1/billing/payments/${PIX_PAYMENT_ID}/receipt`;
+
+function pendingReceipt() {
+  return json(404, { status: 404, code: 'resource.not_found' });
+}
 
 const secure = SecureStore as unknown as { __reset: () => void };
 const clipboard = Clipboard as unknown as {
@@ -53,6 +65,7 @@ function renderWallet(
   options: {
     provider?: 'simulated' | 'stripe';
     method?: 'pix' | 'boleto';
+    pixExpiresAt?: string;
   } = {},
   override?: FetchHandler,
 ): PaymentLog {
@@ -89,12 +102,26 @@ function renderWallet(
       const payment =
         body.method === 'boleto'
           ? makeBoletoPayment({ provider: options.provider ?? 'simulated' })
-          : makePixPayment({ provider: options.provider ?? 'simulated' });
+          : options.provider === 'stripe'
+            ? makePixPayment({
+                provider: 'stripe',
+                providerData: {
+                  qrPayload: STRIPE_PIX_CODE,
+                  copiaECola: STRIPE_PIX_CODE,
+                  expiresAt:
+                    options.pixExpiresAt ??
+                    new Date(Date.now() + 60_000).toISOString(),
+                } as unknown as PaymentView['providerData'],
+              })
+            : makePixPayment();
       return json(201, {
         payment,
         charge: makeOpenCharge(),
         mandateCreated: false,
       });
+    }
+    if (request.method === 'GET' && request.path === RECEIPT_PATH) {
+      return pendingReceipt();
     }
     const simulateMatch =
       /^\/v1\/billing\/payments\/([0-9a-f-]+)\/simulate$/.exec(request.path);
@@ -150,6 +177,10 @@ describe('aluno payment sheets (BIL.17)', () => {
     queryClient.clear();
   });
 
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('Pix sheet creates the attempt, renders the QR and copies the copia-e-cola', async () => {
     const log = renderWallet();
     await openCarteiraTab();
@@ -198,15 +229,150 @@ describe('aluno payment sheets (BIL.17)', () => {
     await waitFor(() => expect(screen.getByText('Paga')).toBeTruthy());
   });
 
-  it('hides the simulate button when the provider is not simulated (story 44)', async () => {
+  it('copies the Stripe code and confirms the opened charge after a temporary receipt failure', async () => {
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    let receiptStatus = 404;
+    const receiptResponses: number[] = [];
+    const log = renderWallet({ provider: 'stripe' }, (request) => {
+      if (request.method !== 'GET') return null;
+      if (request.path === RECEIPT_PATH) {
+        receiptResponses.push(receiptStatus);
+        if (receiptStatus === 404) return pendingReceipt();
+        if (receiptStatus === 503) {
+          return json(503, { status: 503, code: 'service.unavailable' });
+        }
+        return json(
+          200,
+          makeReceipt({
+            payment: makePixPayment({
+              provider: 'stripe',
+              status: 'succeeded',
+            }),
+            charge: makeOpenCharge({ status: 'paid' }),
+          }),
+        );
+      }
+      if (receiptStatus === 200 && request.path === '/v1/aluno/wallet') {
+        return json(200, {
+          ...makeWallet(),
+          currentCharge: makeOpenCharge({
+            id: '018f0000-0000-7000-b002-000000000004',
+            dueDate: '2026-09-10',
+            periodStart: '2026-09-01',
+            periodEnd: '2026-09-30',
+          }),
+        });
+      }
+      return null;
+    });
+    await openCarteiraTab();
+    await openSheet('Pagar com Pix', 'pix-sheet');
+
+    await waitFor(() => expect(screen.getByTestId('pix-qr')).toBeTruthy());
+    await waitFor(() => expect(receiptResponses).toContain(404));
+    expect(screen.UNSAFE_getByType(QRCode).props).toMatchObject({
+      value: STRIPE_PIX_CODE,
+      size: 150,
+      quietZone: 29,
+      ecl: 'M',
+      color: tokens.color.gray['950'],
+      backgroundColor: tokens.color.white,
+    });
+    expect(screen.queryByText('Simular pagamento')).toBeNull();
+    expect(screen.queryByTestId('payment-success-pop')).toBeNull();
+    await act(async () => {
+      fireEvent.press(screen.getByText('Copiar código Pix'));
+    });
+    expect(clipboard.__copied()).toEqual([STRIPE_PIX_CODE]);
+    expect(screen.getByText('Código Pix copiado.')).toBeTruthy();
+
+    receiptStatus = 503;
+    await act(async () => {
+      jest.advanceTimersByTime(4_000);
+    });
+    await waitFor(() => expect(receiptResponses).toContain(503));
+    expect(screen.queryByTestId('payment-success-pop')).toBeNull();
+    expect(announce).not.toHaveBeenCalled();
+
+    receiptStatus = 200;
+    await act(async () => {
+      jest.advanceTimersByTime(4_000);
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('payment-success-pop')).toBeTruthy(),
+    );
+    expect(announce).toHaveBeenCalledTimes(1);
+    expect(announce).toHaveBeenCalledWith('Pagamento confirmado');
+    expect(log.simulated).toEqual([]);
+    await waitFor(() =>
+      expect(
+        screen.getByText('Mensalidade · setembro', {
+          includeHiddenElements: true,
+        }),
+      ).toBeTruthy(),
+    );
+    expect(
+      screen.getByText('Mensalidade de agosto · Alpha Jiu-Jitsu'),
+    ).toBeTruthy();
+    await act(async () => {
+      fireEvent.press(screen.getByText('Fechar'));
+    });
+    expect(screen.queryByTestId('pix-sheet')).toBeNull();
+  });
+
+  it('hides the Stripe code at its provider expiry and stops checking on close', async () => {
+    let receiptRequests = 0;
+    renderWallet(
+      {
+        provider: 'stripe',
+        pixExpiresAt: new Date(Date.now() + 20_000).toISOString(),
+      },
+      (request) => {
+        if (request.method !== 'GET' || request.path !== RECEIPT_PATH)
+          return null;
+        receiptRequests += 1;
+        return pendingReceipt();
+      },
+    );
+    await openCarteiraTab();
+    await openSheet('Pagar com Pix', 'pix-sheet');
+
+    await waitFor(() => expect(screen.getByTestId('pix-qr')).toBeTruthy());
+    await act(async () => {
+      jest.advanceTimersByTime(20_000);
+    });
+    expect(screen.queryByTestId('pix-qr')).toBeNull();
+    expect(screen.queryByText('Copiar código Pix')).toBeNull();
+    expect(screen.getByText(/Código Pix expirado/)).toBeTruthy();
+    expect(clipboard.__copied()).toEqual([]);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('pix-sheet-scrim'));
+    });
+    const requestsAtClose = receiptRequests;
+    expect(requestsAtClose).toBeGreaterThan(0);
+    await act(async () => {
+      jest.advanceTimersByTime(8_000);
+    });
+    expect(receiptRequests).toBe(requestsAtClose);
+  });
+
+  it('shows a copy failure when the clipboard rejects the Pix code', async () => {
+    jest.mocked(Clipboard.setStringAsync).mockResolvedValueOnce(false);
     renderWallet({ provider: 'stripe' });
     await openCarteiraTab();
     await openSheet('Pagar com Pix', 'pix-sheet');
 
     await waitFor(() => expect(screen.getByTestId('pix-qr')).toBeTruthy());
-    expect(screen.queryByText('Simular pagamento')).toBeNull();
-    // The copy affordance stays — only the simulate affordance is gated.
-    expect(screen.getByText('Copiar código Pix')).toBeTruthy();
+    await act(async () => {
+      fireEvent.press(screen.getByText('Copiar código Pix'));
+    });
+    expect(
+      screen.getByText('Não foi possível copiar o código Pix.'),
+    ).toBeTruthy();
+    expect(screen.queryByText('Código Pix copiado.')).toBeNull();
   });
 
   it('boleto sheet renders barcode + linha digitável with copy and compensação (story 11)', async () => {

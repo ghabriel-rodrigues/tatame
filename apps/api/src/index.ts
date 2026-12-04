@@ -34,6 +34,7 @@ export {
   type PaymentProviderPort,
   type ProviderEvent,
 } from './infra/payments/payment-provider.port.js';
+export { StripePaymentProvider } from './infra/payments/stripe-payment.provider.js';
 export { ProviderEventsService } from './modules/billing/services/provider-events.service.js';
 export { MaterializationService } from './modules/billing/services/materialization.service.js';
 export {

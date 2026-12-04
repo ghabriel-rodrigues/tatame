@@ -46,7 +46,9 @@ import { HistoryRow } from '../../../features/billing/ui';
 import { QueryState } from '../../../features/enrollment/ui';
 import { useSession } from '../../../session/session-store';
 
-type SheetMethod = 'pix' | 'boleto' | 'card';
+type PaymentSheet =
+  | { method: 'pix'; chargeId: string; amountCents: number; subtitle: string }
+  | { method: 'boleto' | 'card' };
 
 export default function AlunoCarteiraScreen() {
   const theme = useTheme();
@@ -55,7 +57,7 @@ export default function AlunoCarteiraScreen() {
   const walletQuery = api.useQuery('get', '/v1/aluno/wallet');
   const cancelMandate = api.useMutation('delete', '/v1/aluno/wallet/mandate');
 
-  const [sheet, setSheet] = useState<SheetMethod | null>(null);
+  const [sheet, setSheet] = useState<PaymentSheet | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [mandateError, setMandateError] = useState<string | null>(null);
 
@@ -153,7 +155,14 @@ export default function AlunoCarteiraScreen() {
                       <TatameButton
                         fullWidth
                         label="Pagar com Pix"
-                        onPress={() => setSheet('pix')}
+                        onPress={() =>
+                          setSheet({
+                            method: 'pix',
+                            chargeId: charge.id,
+                            amountCents: charge.amountCents,
+                            subtitle: `Mensalidade de ${chargeMonth}${academyName ? ` · ${academyName}` : ''}`,
+                          })
+                        }
                       />
                       <View
                         style={{ flexDirection: 'row', gap: theme.space['2'] }}
@@ -163,7 +172,7 @@ export default function AlunoCarteiraScreen() {
                             fullWidth
                             variant="secondary"
                             label="Boleto"
-                            onPress={() => setSheet('boleto')}
+                            onPress={() => setSheet({ method: 'boleto' })}
                           />
                         </View>
                         <View style={{ flex: 1 }}>
@@ -171,7 +180,7 @@ export default function AlunoCarteiraScreen() {
                             fullWidth
                             variant="secondary"
                             label="Cartão"
-                            onPress={() => setSheet('card')}
+                            onPress={() => setSheet({ method: 'card' })}
                           />
                         </View>
                       </View>
@@ -269,17 +278,17 @@ export default function AlunoCarteiraScreen() {
         </Animated.View>
       </ScrollView>
 
-      {charge && sheet === 'pix' ? (
+      {sheet?.method === 'pix' ? (
         <PixSheet
           open
           onClose={() => setSheet(null)}
           scope="aluno"
-          chargeId={charge.id}
-          amountCents={charge.amountCents}
-          subtitle={`Mensalidade de ${chargeMonth}${academyName ? ` · ${academyName}` : ''}`}
+          chargeId={sheet.chargeId}
+          amountCents={sheet.amountCents}
+          subtitle={sheet.subtitle}
         />
       ) : null}
-      {charge && sheet === 'boleto' ? (
+      {charge && sheet?.method === 'boleto' ? (
         <BoletoSheet
           open
           onClose={() => setSheet(null)}
@@ -288,7 +297,7 @@ export default function AlunoCarteiraScreen() {
           subtitle={`Mensalidade de ${chargeMonth} · vence em ${shortDayMonth(charge.dueDate)} · ${formatBRL(charge.amountCents)}`}
         />
       ) : null}
-      {charge && sheet === 'card' ? (
+      {charge && sheet?.method === 'card' ? (
         <CardSheet
           open
           onClose={() => setSheet(null)}

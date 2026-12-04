@@ -5,7 +5,7 @@ import { configureApp } from './app/setup.js';
 import { APP_CONFIG, type AppConfig } from './infra/config/app-config.js';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   configureApp(app);
   const config = app.get<AppConfig>(APP_CONFIG);
   await app.listen(config.port);

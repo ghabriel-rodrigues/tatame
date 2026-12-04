@@ -5,6 +5,8 @@ import {
   AppModule,
   configureApp,
   NOTIFICATION_PORT,
+  PAYMENT_PROVIDER_PORT,
+  type PaymentProviderPort,
   type PasswordResetNotification,
 } from '@org/api';
 import {
@@ -62,6 +64,7 @@ export interface TestApp {
 export async function createTestApp(overrides?: {
   /** Extra env for this app boot (e.g. PAYMENTS_PROVIDER=stripe gating). */
   env?: Record<string, string>;
+  paymentProvider?: PaymentProviderPort;
 }): Promise<TestApp> {
   const fresh: FreshDb = await createFreshDb(testAdminUrl());
   const appDb = createAppDb(fresh.url);
@@ -107,16 +110,21 @@ export async function createTestApp(overrides?: {
   }
 
   const sentEmails: PasswordResetNotification[] = [];
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  const moduleBuilder = Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(NOTIFICATION_PORT)
     .useValue({
       sendPasswordReset: async (input: PasswordResetNotification) => {
         sentEmails.push(input);
       },
-    })
-    .compile();
+    });
+  if (overrides?.paymentProvider) {
+    moduleBuilder
+      .overrideProvider(PAYMENT_PROVIDER_PORT)
+      .useValue(overrides.paymentProvider);
+  }
+  const moduleRef = await moduleBuilder.compile();
 
-  const app = moduleRef.createNestApplication({ logger: false });
+  const app = moduleRef.createNestApplication({ logger: false, rawBody: true });
   configureApp(app);
   await app.init();
 

@@ -1,20 +1,27 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import {
   academies,
   academyPlans,
+  academySubscriptions,
   charges,
   guardians,
   orders,
   paymentMandates,
   payments,
+  platformPlans,
   students,
+  users,
   withTenant,
   type DbHandle,
   type DbTransaction,
 } from '@tatame/db';
 import type { AuthContext } from '../../../common/auth-context.js';
-import { ErrorCodes, problem } from '../../../common/problem.js';
+import {
+  ErrorCodes,
+  ProblemException,
+  problem,
+} from '../../../common/problem.js';
 import {
   APP_CONFIG,
   type AppConfig,
@@ -29,6 +36,27 @@ import {
   ProviderEventsService,
   type BillingActor,
 } from './provider-events.service.js';
+import {
+  lockPaymentCharge,
+  pendingStripePayments,
+  readStripePixAttempt,
+  stripePixBinding,
+  type StripePixAttemptData,
+} from './stripe-pix-attempt.js';
+
+// Stripe can prune the create idempotency key after 24 hours. A local
+// reservation without an intent ID is kept for reconciliation after that.
+const STRIPE_CREATE_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
+const STRIPE_PIX_MINIMUM_CENTS = 50;
+
+type PaymentRow = typeof payments.$inferSelect;
+type ChargeRow = typeof charges.$inferSelect;
+
+interface PaymentCreation {
+  payment: PaymentView;
+  charge: ChargeView;
+  mandateCreated: boolean;
+}
 
 /**
  * `buyer` is the persona-neutral order-charge ownership (spec 009): the payer
@@ -108,7 +136,12 @@ export function toPaymentView(row: typeof payments.$inferSelect): PaymentView {
     amountCents: row.amountCents,
     currency: row.currency,
     provider: row.provider,
-    providerData: row.providerData,
+    providerData:
+      row.provider === 'stripe'
+        ? row.status === 'pending'
+          ? (readStripePixAttempt(row.providerData)?.pix ?? null)
+          : null
+        : row.providerData,
     paidAt: row.paidAt ? row.paidAt.toISOString() : null,
     receiptUrl: row.receiptUrl,
   };
@@ -141,11 +174,7 @@ export class PaymentFlowService {
     payer: PayerKind,
     chargeId: string,
     input: CreatePaymentInput,
-  ): Promise<{
-    payment: PaymentView;
-    charge: ChargeView;
-    mandateCreated: boolean;
-  }> {
+  ): Promise<PaymentCreation> {
     if (input.recurrence && input.method !== 'card') {
       throw problem(
         422,
@@ -154,13 +183,34 @@ export class PaymentFlowService {
       );
     }
 
+    if (this.provider.name === 'stripe') {
+      if (input.method !== 'pix') {
+        throw problem(
+          422,
+          ErrorCodes.VALIDATION_FAILED,
+          'Stripe checkout supports Pix only',
+        );
+      }
+      try {
+        return await this.createStripePix(ctx, payer, chargeId);
+      } catch (error) {
+        if (error instanceof ProblemException) throw error;
+        throw problem(
+          503,
+          ErrorCodes.INTERNAL,
+          'Pix checkout is temporarily unavailable',
+        );
+      }
+    }
+
     const today = localDate();
     const prepared = await withTenant(
       this.appDb.db,
       { tenantId: ctx.tenantId, userId: ctx.userId },
       async (tx) => {
-        const charge = await this.ownedCharge(tx, ctx, payer, chargeId);
-        this.assertPayable(charge);
+        await this.ownedCharge(tx, ctx, payer, chargeId);
+        const charge = await this.lockPayableCharge(tx, chargeId);
+        await this.assertNoPendingStripePix(tx, charge.id);
 
         let mandateCreated = false;
         let providerMandateId: string | null = null;
@@ -266,6 +316,318 @@ export class PaymentFlowService {
     };
   }
 
+  private async createStripePix(
+    ctx: AuthContext & { tenantId: string },
+    payer: PayerKind,
+    chargeId: string,
+  ): Promise<PaymentCreation> {
+    const tenantContext = { tenantId: ctx.tenantId, userId: ctx.userId };
+    const prepared = await withTenant(
+      this.appDb.db,
+      tenantContext,
+      async (tx) => {
+        await this.ownedCharge(tx, ctx, payer, chargeId);
+        const charge = await this.lockPayableCharge(tx, chargeId);
+        if (charge.origin !== 'plan' || charge.currency !== 'BRL') {
+          throw problem(
+            422,
+            ErrorCodes.VALIDATION_FAILED,
+            'Stripe Pix requires a BRL membership charge',
+          );
+        }
+        if (charge.amountCents < STRIPE_PIX_MINIMUM_CENTS) {
+          throw problem(
+            422,
+            ErrorCodes.VALIDATION_FAILED,
+            'Stripe Pix requires a minimum charge of R$ 0,50',
+          );
+        }
+        const reservation = await this.reserveStripePix(tx, ctx, charge);
+        return { charge, ...reservation };
+      },
+    );
+
+    const { charge, payment, data } = prepared;
+    if (!payment.providerPaymentId) {
+      await this.confirmStripePix(ctx.tenantId, charge, payment, data);
+    }
+
+    const fresh = await this.readPair(ctx.tenantId, payment.id);
+    if (fresh.payment.status === 'pending') {
+      const code = readStripePixAttempt(fresh.payment.providerData)?.pix;
+      if (!code || Date.parse(code.expiresAt) <= Date.now()) {
+        throw problem(
+          409,
+          ErrorCodes.BILLING_CHARGE_NOT_PAYABLE,
+          'Pix code expired; request a new code',
+        );
+      }
+    } else if (fresh.payment.status !== 'succeeded') {
+      throw problem(
+        409,
+        ErrorCodes.BILLING_CHARGE_NOT_PAYABLE,
+        'Pix attempt was closed; request a new code',
+      );
+    }
+    return {
+      payment: toPaymentView(fresh.payment),
+      charge: toChargeView(fresh.charge, localDate()),
+      mandateCreated: false,
+    };
+  }
+
+  private async reserveStripePix(
+    tx: DbTransaction,
+    ctx: AuthContext & { tenantId: string },
+    charge: ChargeRow,
+  ): Promise<{ payment: PaymentRow; data: StripePixAttemptData }> {
+    const [existing, duplicate] = await pendingStripePayments(tx, charge.id);
+    if (duplicate) {
+      throw problem(
+        503,
+        ErrorCodes.INTERNAL,
+        'Pix attempts require reconciliation',
+      );
+    }
+    if (existing) {
+      const data = this.stripeAttemptData(existing);
+      if (
+        !existing.providerPaymentId ||
+        (data.pix && Date.parse(data.pix.expiresAt) > Date.now())
+      ) {
+        return { payment: existing, data };
+      }
+      await this.retireStripePix(
+        tx,
+        existing,
+        existing.providerPaymentId,
+        data,
+      );
+    }
+
+    const data = await this.stripeReservationData(tx, ctx, charge);
+    const [payment] = await tx
+      .insert(payments)
+      .values({
+        tenantId: ctx.tenantId,
+        chargeId: charge.id,
+        method: 'pix',
+        amountCents: charge.amountCents,
+        currency: charge.currency,
+        provider: 'stripe',
+        providerData: data,
+      })
+      .returning();
+    if (!payment)
+      throw problem(500, ErrorCodes.INTERNAL, 'Pix reservation failed');
+    return { payment, data };
+  }
+
+  private async stripeReservationData(
+    tx: DbTransaction,
+    ctx: AuthContext & { tenantId: string },
+    charge: ChargeRow,
+  ): Promise<StripePixAttemptData> {
+    const [academy] = await tx
+      .select({
+        account: academies.providerAccountId,
+        feeBps: platformPlans.feeBps,
+      })
+      .from(academies)
+      .leftJoin(
+        academySubscriptions,
+        and(
+          eq(academySubscriptions.academyId, academies.id),
+          inArray(academySubscriptions.status, [
+            'trialing',
+            'active',
+            'past_due',
+          ]),
+        ),
+      )
+      .leftJoin(
+        platformPlans,
+        eq(platformPlans.id, academySubscriptions.platformPlanId),
+      )
+      .where(eq(academies.id, ctx.tenantId));
+    if (!academy?.account || !/^acct_[a-zA-Z0-9]+$/.test(academy.account)) {
+      throw problem(
+        503,
+        ErrorCodes.INTERNAL,
+        'Academy Pix account is not configured',
+      );
+    }
+    const [payer] = await tx
+      .select({ name: users.fullName, email: users.email })
+      .from(users)
+      .where(eq(users.id, ctx.userId));
+    const data = readStripePixAttempt({
+      destinationAccountId: academy.account,
+      applicationFeeCents: Math.round(
+        (charge.amountCents * (academy.feeBps ?? 0)) / 10_000,
+      ),
+      actor: asActor(ctx),
+      payer,
+    });
+    if (!data?.payer || data.applicationFeeCents > charge.amountCents) {
+      throw problem(
+        503,
+        ErrorCodes.INTERNAL,
+        'Pix checkout details are unavailable',
+      );
+    }
+    return data;
+  }
+
+  private async retireStripePix(
+    tx: DbTransaction,
+    payment: PaymentRow,
+    intentId: string,
+    data: StripePixAttemptData,
+  ) {
+    let canceled: boolean | undefined;
+    try {
+      canceled = await this.provider.cancelPixCharge?.(intentId);
+    } catch {
+      throw problem(
+        503,
+        ErrorCodes.INTERNAL,
+        'Pix provider could not confirm cancellation',
+      );
+    }
+    if (!canceled) {
+      throw problem(
+        409,
+        ErrorCodes.BILLING_CHARGE_NOT_PAYABLE,
+        'Previous Pix payment still needs confirmation',
+      );
+    }
+    await tx
+      .update(payments)
+      .set({
+        status: 'failed',
+        providerData: stripePixBinding(data),
+        updatedAt: new Date(),
+      })
+      .where(eq(payments.id, payment.id));
+  }
+
+  private async confirmStripePix(
+    tenantId: string,
+    charge: ChargeRow,
+    payment: PaymentRow,
+    data: StripePixAttemptData,
+  ) {
+    if (
+      !data.payer ||
+      Date.now() - payment.createdAt.getTime() >= STRIPE_CREATE_RETRY_WINDOW_MS
+    ) {
+      throw problem(
+        503,
+        ErrorCodes.INTERNAL,
+        'Pix reservation requires reconciliation',
+      );
+    }
+    let result: Awaited<ReturnType<PaymentProviderPort['createPixCharge']>>;
+    try {
+      result = await this.provider.createPixCharge({
+        tenantId,
+        chargeId: charge.id,
+        amountCents: payment.amountCents,
+        currency: payment.currency,
+        dueDate: charge.dueDate,
+        stripe: {
+          attemptId: payment.id,
+          destinationAccountId: data.destinationAccountId,
+          applicationFeeCents: data.applicationFeeCents,
+          payerName: data.payer.name,
+          payerEmail: data.payer.email,
+        },
+      });
+    } catch {
+      // A terminal webhook may settle before Stripe returns a displayable code.
+      const fresh = await this.readPair(tenantId, payment.id);
+      if (fresh.payment.status === 'succeeded') return;
+      throw problem(
+        503,
+        ErrorCodes.INTERNAL,
+        'Pix provider could not confirm a code',
+      );
+    }
+
+    await withTenant(this.appDb.db, tenantId, async (tx) => {
+      const lockedCharge = await lockPaymentCharge(tx, charge.id);
+      if (!lockedCharge)
+        throw problem(
+          503,
+          ErrorCodes.INTERNAL,
+          'Pix charge requires reconciliation',
+        );
+      const [current] = await tx
+        .select()
+        .from(payments)
+        .where(eq(payments.id, payment.id));
+      if (current?.providerPaymentId === result.providerPaymentId) return;
+      if (
+        !current ||
+        current.status !== 'pending' ||
+        current.providerPaymentId
+      ) {
+        throw problem(
+          503,
+          ErrorCodes.INTERNAL,
+          'Pix reservation requires reconciliation',
+        );
+      }
+      await tx
+        .update(payments)
+        .set({
+          providerPaymentId: result.providerPaymentId,
+          providerData: {
+            ...stripePixBinding(data),
+            pix: {
+              qrPayload: result.qrPayload,
+              copiaECola: result.copiaECola,
+              expiresAt: result.expiresAt,
+            },
+          } satisfies StripePixAttemptData,
+          updatedAt: new Date(),
+        })
+        .where(eq(payments.id, current.id));
+    });
+  }
+
+  private stripeAttemptData(payment: PaymentRow): StripePixAttemptData {
+    const data = readStripePixAttempt(payment.providerData);
+    if (!data)
+      throw problem(
+        503,
+        ErrorCodes.INTERNAL,
+        'Pix reservation requires reconciliation',
+      );
+    return data;
+  }
+
+  private async lockPayableCharge(
+    tx: DbTransaction,
+    chargeId: string,
+  ): Promise<ChargeRow> {
+    const charge = await lockPaymentCharge(tx, chargeId);
+    if (!charge) throw problem(404, ErrorCodes.NOT_FOUND, 'Charge not found');
+    this.assertPayable(charge);
+    return charge;
+  }
+
+  private async assertNoPendingStripePix(tx: DbTransaction, chargeId: string) {
+    if ((await pendingStripePayments(tx, chargeId)).length) {
+      throw problem(
+        409,
+        ErrorCodes.BILLING_CHARGE_NOT_PAYABLE,
+        'A Stripe Pix payment is still pending',
+      );
+    }
+  }
+
   /**
    * Materialization auto-settle path: charge an open receivable against its
    * student's active mandate. Same normalized-handler funnel as everything
@@ -276,31 +638,40 @@ export class PaymentFlowService {
     tenantId: string,
     charge: typeof charges.$inferSelect,
     providerMandateId: string | null,
-  ): Promise<void> {
-    const result = await this.provider.createCardCharge({
-      tenantId,
-      chargeId: charge.id,
-      amountCents: charge.amountCents,
-      currency: charge.currency,
-      dueDate: charge.dueDate,
-      providerMandateId,
-    });
-    await withTenant(
+  ): Promise<boolean> {
+    if (this.provider.name !== 'simulated') return false;
+    const result = await withTenant(
       this.appDb.db,
       { tenantId, userId: actor.userId },
       async (tx) => {
-        await this.ensurePendingPayment(tx, tenantId, charge, {
+        const current = await lockPaymentCharge(tx, charge.id);
+        if (
+          !current ||
+          (current.status !== 'open' && current.status !== 'overdue')
+        )
+          return null;
+        if ((await pendingStripePayments(tx, current.id)).length) return null;
+        const attempt = await this.provider.createCardCharge({
+          tenantId,
+          chargeId: current.id,
+          amountCents: current.amountCents,
+          currency: current.currency,
+          dueDate: current.dueDate,
+          providerMandateId,
+        });
+        await this.ensurePendingPayment(tx, tenantId, current, {
           method: 'card',
-          providerPaymentId: result.providerPaymentId,
+          providerPaymentId: attempt.providerPaymentId,
           providerData: {
-            ...result.card,
+            ...attempt.card,
             recurring: Boolean(providerMandateId),
           },
         });
+        return attempt;
       },
     );
-    if (result.status === 'succeeded') {
-      await this.providerEvents.handleProviderEvent(
+    if (result?.status === 'succeeded') {
+      const outcome = await this.providerEvents.handleProviderEvent(
         {
           type: 'payment.succeeded',
           provider: this.provider.name,
@@ -310,7 +681,13 @@ export class PaymentFlowService {
         },
         actor,
       );
+      return outcome.applied;
     }
+    return false;
+  }
+
+  usesSimulatedCardMandates(): boolean {
+    return this.provider.name === 'simulated';
   }
 
   /**
@@ -338,7 +715,9 @@ export class PaymentFlowService {
           .select()
           .from(payments)
           .where(eq(payments.id, paymentId));
-        if (!row) throw problem(404, ErrorCodes.NOT_FOUND, 'Payment not found');
+        if (!row || row.provider !== 'simulated') {
+          throw problem(404, ErrorCodes.NOT_FOUND, 'Payment not found');
+        }
         // Order charges are persona-neutral: ownership is the order's buyer
         // (spec 009 — a professor buyer has no student row to match on).
         const [target] = await tx
@@ -351,8 +730,9 @@ export class PaymentFlowService {
             : ctx.role === 'guardian'
               ? 'guardian'
               : 'student';
-        const charge = await this.ownedCharge(tx, ctx, payer, row.chargeId);
-        this.assertPayable(charge);
+        await this.ownedCharge(tx, ctx, payer, row.chargeId);
+        const charge = await this.lockPayableCharge(tx, row.chargeId);
+        await this.assertNoPendingStripePix(tx, charge.id);
         if (row.status !== 'pending') {
           throw problem(
             409,
@@ -504,6 +884,16 @@ export class PaymentFlowService {
             'Only settled payments can be refunded',
           );
         }
+        if (
+          row.provider !== 'simulated' ||
+          row.provider !== this.provider.name
+        ) {
+          throw problem(
+            409,
+            ErrorCodes.BILLING_REFUND_UNSETTLED,
+            'This provider refund is unavailable',
+          );
+        }
         return row;
       },
     );
@@ -566,7 +956,10 @@ export class PaymentFlowService {
         const mandate = await this.activeMandate(tx, student.id);
         if (!mandate)
           throw problem(404, ErrorCodes.NOT_FOUND, 'No active recurrence');
-        if (mandate.providerMandateId) {
+        if (
+          mandate.providerMandateId &&
+          mandate.provider === this.provider.name
+        ) {
           await this.provider.cancelMandate(mandate.providerMandateId);
         }
         await tx

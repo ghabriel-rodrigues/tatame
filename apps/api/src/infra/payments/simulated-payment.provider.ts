@@ -74,7 +74,7 @@ export class SimulatedPaymentProvider implements PaymentProviderPort {
     return { providerRefundId: `SIM-REFUND-${providerPaymentId}` };
   }
 
-  verifyAndParseWebhook(): ProviderEvent[] {
+  async verifyAndParseWebhook(): Promise<ProviderEvent[]> {
     // No webhooks in the simulated driver — the simulate endpoint synthesizes
     // normalized events directly.
     return [];

@@ -18,10 +18,16 @@ import { StripePaymentProvider } from './stripe-payment.provider.js';
     {
       provide: PAYMENT_PROVIDER_PORT,
       inject: [APP_CONFIG],
-      useFactory: (config: AppConfig): PaymentProviderPort =>
-        config.paymentsProvider === 'stripe'
-          ? new StripePaymentProvider()
-          : new SimulatedPaymentProvider(),
+      useFactory: (config: AppConfig): PaymentProviderPort => {
+        if (config.paymentsProvider === 'simulated')
+          return new SimulatedPaymentProvider();
+        if (!config.stripe) throw new Error('Stripe configuration is required');
+        return new StripePaymentProvider(
+          config.stripe.secretKey,
+          config.stripe.webhookSecret,
+          config.stripe.mode,
+        );
+      },
     },
   ],
   exports: [PAYMENT_PROVIDER_PORT],

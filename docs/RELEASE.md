@@ -140,8 +140,8 @@ validated env, run migrations as the owner role, deploy the committed image.
      PAYMENTS_PROVIDER=simulated
    ```
 
-   (`API_PORT`, TTLs default sanely; `PAYMENTS_PROVIDER=stripe` only after
-   the H4 stage-2 swap ships.)
+   `API_PORT` and the token TTLs have defaults. Follow H4 to configure a
+   separate Stripe test environment.
 
 6. Run migrations against production (from your machine, `DATABASE_URL`
    pointing at the cluster **as `tatame_owner`**):
@@ -171,34 +171,55 @@ the refresh cookie; a page reload stays authenticated).
 
 ---
 
-## H4 — Stripe live mode + webhook
+## H4 — Stripe Pix sandbox and production
 
-Prerequisite: H3 (the webhook needs the API origin). Note the current
-runtime state honestly: v1 runs `PAYMENTS_PROVIDER=simulated`; the Stripe
-Connect driver is a compile-checked stub (spec 006 stage-2). Live keys are
-provisioned now so the stage-2 swap is a config flip, not an account chase.
+Prerequisite: H3 for the API origin. Keep the public demo on
+`PAYMENTS_PROVIDER=simulated`. Use a separate sandbox database and API
+for Stripe tests. Stripe mode currently supports one-time Pix for academy
+membership charges.
 
-1. Stripe Dashboard → complete live-mode activation (business details, bank
-   account for payouts).
-2. Copy the live keys: secret `sk_live_…`, publishable `pk_live_…`.
-3. Put the secret key in the **API host's secret store only** (H3 vendor,
-   e.g. `fly secrets set STRIPE_SECRET_KEY=sk_live_…`). It never enters
-   Netlify, EAS, or any client store.
-4. Register the webhook endpoint: Dashboard → Developers → Webhooks → Add
-   endpoint → `https://<api origin>/api/billing/stripe/webhook` (confirm the
-   exact route against the API's billing module when the stage-2 driver
-   lands). Subscribe to the events the driver documents. Copy the signing
-   secret `whsec_…` into the API host secrets as `STRIPE_WEBHOOK_SECRET`.
-5. Distribute the publishable key to the clients: Netlify
-   `VITE_STRIPE_PUBLISHABLE_KEY` (production context, H2) and EAS
-   `EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY` (H6).
-6. When the stage-2 swap ships: set `PAYMENTS_PROVIDER=stripe` on the API
-   host and redeploy.
+1. In Stripe, select a managed Brazilian platform sandbox and enable Pix
+   in Payment methods. Configure a Brazilian Connect test account for the
+   academy. Verify its transfers capability and the intended platform fee.
+   An anonymous Stripe CLI sandbox can issue direct test Pix codes. Its
+   restricted key cannot create the connected account this flow requires.
+2. In the isolated Tatame database, use the existing platform operator role
+   to bind the academy to that connected test account. Substitute the IDs
+   below. Read back the returned slug and account before committing. Roll
+   back if the update returns a different academy or no row.
 
-**Verify:** Stripe Dashboard → Webhooks → the endpoint shows as enabled;
-"Send test webhook" reaches the API (2xx once the driver is live; until
-then, keys are stored and the endpoint is registered — record that state
-here). Live keys appear in exactly one server-side store.
+   ```sql
+   BEGIN;
+   UPDATE academies
+   SET provider_account_id = '<connected test acct_ ID>'
+   WHERE id = '<sandbox academy UUID>' AND slug = '<sandbox academy slug>'
+   RETURNING id, slug, provider_account_id;
+   -- COMMIT after checking all three values, or ROLLBACK.
+   ```
+
+3. Set `PAYMENTS_PROVIDER=stripe` and `STRIPE_MODE=test` on the isolated
+   API. Store the sandbox `STRIPE_SECRET_KEY` and
+   `STRIPE_WEBHOOK_SECRET` in its server-side secret store.
+4. Register the platform-account endpoint
+   `https://<api origin>/v1/billing/webhooks/stripe`. Select
+   `payment_intent.succeeded` and `payment_intent.canceled`.
+   For local development, forward these events with the Stripe CLI to
+   `http://localhost:3000/v1/billing/webhooks/stripe` and use its separate
+   signing secret.
+5. Open an unpaid membership in the app. Generate Pix, scan the QR and
+   compare the decoded string with Copia e Cola. Check the amount, destination,
+   expiry and tenant. Use the Stripe sandbox confirmation flow and verify
+   that the receipt appears after webhook delivery. Repeat the webhook to
+   confirm the receipt and audit remain single records.
+
+**Live pilot.** Use a healthy Brazilian academy with verified settlement and
+payout settings. Approve the payee and amount in advance. Use real bank scans
+and pastes on separate test charges. Reconcile both outcomes against Stripe,
+including payment-level fees. The Tatame payout report still estimates fees
+from the current plan. Its Retido label does not hold Stripe payouts. Verify
+actual payout retention and reconcile fees, transfers and refunds before
+enabling routine live payments. Use `STRIPE_MODE=live` only with live server
+credentials and a matching platform webhook in an approved environment.
 
 ---
 
@@ -232,11 +253,8 @@ for this workflow.
    committed in `app.json`; the command writes the EAS `projectId`).
 3. Configure `eas.json` build profiles (`preview` = internal distribution,
    `production` = store builds) if not already present.
-4. Set build-time env per profile via `eas env` (public prefix only —
-   infra-05: no server secrets exist in mobile apps):
-   - `EXPO_PUBLIC_API_URL=https://<api origin>` (H3)
-   - `EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY=pk_live_…` (H4; test key on
-     `preview`)
+4. Set `EXPO_PUBLIC_API_URL` with `eas env`. Use the sandbox API (H4) on
+   `preview` and the production API (H3) on `production`.
 5. First builds: `eas build --profile preview --platform all`, then
    `eas build --profile production --platform all` (production iOS/Android
    builds need the H7 credentials — EAS walks you through signing).
@@ -244,7 +262,7 @@ for this workflow.
    CLI until that changes.
 
 **Verify:** the `preview` build installs on a physical device, boots, and
-logs in against the production API.
+logs in against the sandbox API. Run the Pix checks from H4 on that device.
 
 ---
 

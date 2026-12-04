@@ -222,6 +222,7 @@ export class MaterializationService {
     scope: MaterializationScope,
     today: string,
   ): Promise<number> {
+    if (!this.paymentFlow.usesSimulatedCardMandates()) return 0;
     const due = await withTenant(
       this.appDb.db,
       { tenantId: actor.tenantId, userId: actor.userId },
@@ -239,6 +240,7 @@ export class MaterializationService {
               eq(paymentMandates.tenantId, charges.tenantId),
               eq(paymentMandates.studentId, charges.studentId),
               eq(paymentMandates.status, 'active'),
+              eq(paymentMandates.provider, 'simulated'),
             ),
           )
           .where(
@@ -254,14 +256,16 @@ export class MaterializationService {
           .limit(MATERIALIZATION_CAP),
     );
 
+    let settled = 0;
     for (const row of due) {
-      await this.paymentFlow.settleCardCharge(
+      const applied = await this.paymentFlow.settleCardCharge(
         actor,
         actor.tenantId,
         row.charge,
         row.providerMandateId,
       );
+      if (applied) settled += 1;
     }
-    return due.length;
+    return settled;
   }
 }

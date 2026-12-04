@@ -8,6 +8,7 @@ import { AlunoWalletController } from './controllers/aluno-wallet.controller.js'
 import { BillingSharedController } from './controllers/billing-shared.controller.js';
 import { PlatformRepassesController } from './controllers/platform-repasses.controller.js';
 import { ResponsavelPaymentsController } from './controllers/responsavel-payments.controller.js';
+import { StripeWebhookController } from './controllers/stripe-webhook.controller.js';
 import { AdminOverviewService } from './services/admin-overview.service.js';
 import { EventChargesService } from './services/event-charges.service.js';
 import { OrderChargesService } from './services/order-charges.service.js';
@@ -37,6 +38,7 @@ import { WalletService } from './services/wallet.service.js';
     AdminBillingController,
     AdminPlansController,
     PlatformRepassesController,
+    StripeWebhookController,
   ],
   providers: [
     ProviderEventsService,

@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { ModulesContainer } from '@nestjs/core';
-import { BYPASS_READ_ONLY_KEY, ROLES_KEY } from '@org/api';
+import { BYPASS_READ_ONLY_KEY, PUBLIC_KEY, ROLES_KEY } from '@org/api';
 import { charges, payments, withPlatform } from '@tatame/db';
 import { and, eq, sql as dsql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -157,6 +157,18 @@ describe('billing: platform repasses + CI assertions + provider gating', () => {
             Reflect.getMetadata(ROLES_KEY, handler) ??
             Reflect.getMetadata(ROLES_KEY, metatype) ??
             [];
+          const isPublic =
+            Reflect.getMetadata(PUBLIC_KEY, handler) ??
+            Reflect.getMetadata(PUBLIC_KEY, metatype) ??
+            false;
+          if (fullPath === 'billing/webhooks/stripe') {
+            expect(isPublic).toBe(true);
+            expect(roles).toEqual([]);
+            continue;
+          }
+          expect(isPublic, `${fullPath} must require authentication`).toBe(
+            false,
+          );
           expect(
             roles.length,
             `${metatype.name}.${name} must declare roles`,
@@ -175,8 +187,8 @@ describe('billing: platform repasses + CI assertions + provider gating', () => {
       }
     }
     // The whole billing surface: wallet (3) + responsavel (2) + shared (2) +
-    // admin billing (3) + plans (4) + platform repasses (1).
-    expect(billingRoutes).toBe(15);
+    // admin billing (3) + plans (4) + platform repasses (1) + Stripe (1).
+    expect(billingRoutes).toBe(16);
   });
 
   it('META: every payment-flow mutation carries @BypassReadOnly', () => {
@@ -213,7 +225,12 @@ describe('billing: platform repasses + CI assertions + provider gating', () => {
 
   it('simulate is 404 when the provider is not simulated (env swap)', async () => {
     const stripeApp = await createTestApp({
-      env: { PAYMENTS_PROVIDER: 'stripe' },
+      env: {
+        PAYMENTS_PROVIDER: 'stripe',
+        STRIPE_MODE: 'test',
+        STRIPE_SECRET_KEY: 'sk_test_fixture',
+        STRIPE_WEBHOOK_SECRET: 'whsec_TatameFixture',
+      },
     });
     try {
       const aluno = await stripeApp.login('aluno@tatame.dev');
